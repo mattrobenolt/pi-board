@@ -17,7 +17,3 @@ dev port="8787":
 [doc("Deploy the worker to Cloudflare")]
 deploy:
     wrangler deploy
-
-[doc("Type check worker sources")]
-typecheck:
-    tsc --noEmit
