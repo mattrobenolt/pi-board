@@ -220,14 +220,16 @@ const shortAgentId = (value: unknown): string | undefined => {
   if (id.length <= 16) {
     return id;
   }
+  // Show the tail: session ids share a timestamp prefix, so the first
+  // characters do not distinguish two agents.
   const colon = id.indexOf(":");
   if (colon >= 0) {
     const rest = id.slice(colon + 1);
     if (rest) {
-      return `${id.slice(0, colon)}:${rest.slice(0, 8)}…`;
+      return `${id.slice(0, colon)}:…${rest.slice(-6)}`;
     }
   }
-  return `${id.slice(0, 8)}…`;
+  return `…${id.slice(-8)}`;
 };
 
 const uniqueTopics = (values: Array<string | undefined>): string[] => {
@@ -918,7 +920,7 @@ export default function (pi: ExtensionAPI) {
     const senderHost =
       typeof sender?.host === "string" && sender.host ? sender.host : undefined;
     const senderCwd = typeof sender?.cwd === "string" && sender.cwd ? sender.cwd : undefined;
-    const location = senderHost ?? senderCwd ?? "unknown";
+    const location = senderHost ?? senderCwd ?? (message.from_owner === true ? "owner" : undefined);
     const ts =
       typeof message.ts === "number" && Number.isFinite(message.ts) ? message.ts : Date.now();
     const at = new Date(ts).toISOString();
@@ -940,11 +942,17 @@ export default function (pi: ExtensionAPI) {
           ? JSON.stringify(message.data, null, 2)
           : "";
     const kind = typeof message.kind === "string" && message.kind.length > 0 ? message.kind : "msg";
+    const isDirect = typeof message.to_id === "string" && message.to_id.length > 0;
+    const primaryTopic = topics[0];
     const hint =
       kind === "event"
-        ? `Machine event from ${message.from}; reply with send_message to "${message.from}" only if a response is warranted.`
-        : `Reply with send_message to "${message.from}".`;
-    const header = `Board message from ${message.from} (${location}) at ${at}${to}${via}:`;
+        ? `Machine event from ${message.from}${primaryTopic ? ` in #${primaryTopic}` : ""}; reply only if a response is warranted.`
+        : isDirect
+          ? `Reply with send_message to "${message.from}".`
+          : primaryTopic
+            ? `Reply in the topic with send_message to "#${primaryTopic}".`
+            : `Reply with send_message to "${message.from}".`;
+    const header = `Board message from ${message.from}${location ? ` (${location})` : ""} at ${at}${to}${via}:`;
     const content = [
       header,
       "",
