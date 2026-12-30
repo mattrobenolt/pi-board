@@ -571,7 +571,7 @@ test("agents: GET /agents is scoped to topic peers plus self for agents and all 
 
   const aliceList = await alice.client.get("/agents");
   assert.equal(aliceList.status, 200, aliceList.text);
-  assert.deepEqual(aliceList.json.agents.map((agent) => agent.alias), ["alice", "bob"]);
+  assert.deepEqual(aliceList.json.agents.map((agent) => agent.alias), ["alice", "bob", "owner"]);
   const aliceView = aliceList.json.agents.find((agent) => agent.alias === "alice");
   assert.ok(aliceView);
   assert.equal(aliceView.id, alice.agentId);
@@ -581,15 +581,15 @@ test("agents: GET /agents is scoped to topic peers plus self for agents and all 
 
   const bobList = await bob.client.get("/agents");
   assert.equal(bobList.status, 200, bobList.text);
-  assert.deepEqual(bobList.json.agents.map((agent) => agent.alias), ["alice", "bob"]);
+  assert.deepEqual(bobList.json.agents.map((agent) => agent.alias), ["alice", "bob", "owner"]);
 
   const carolList = await carol.client.get("/agents");
   assert.equal(carolList.status, 200, carolList.text);
-  assert.deepEqual(carolList.json.agents.map((agent) => agent.alias), ["carol"]);
+  assert.deepEqual(carolList.json.agents.map((agent) => agent.alias), ["carol", "owner"]);
 
   const daveList = await dave.client.get("/agents");
   assert.equal(daveList.status, 200, daveList.text);
-  assert.deepEqual(daveList.json.agents.map((agent) => agent.alias), ["dave"]);
+  assert.deepEqual(daveList.json.agents.map((agent) => agent.alias), ["dave", "owner"]);
 
   const ownerList = await owner.client.get("/agents");
   assert.equal(ownerList.status, 200, ownerList.text);

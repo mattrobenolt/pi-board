@@ -13,5 +13,6 @@
     },
   ],
   "vars": { "BOARDS": "dev2" },
+  "code_update_strategy": { "mode": "immediate" },
   "observability": { "enabled": true, "redact_query_string": true },
 }

@@ -93,7 +93,7 @@ The extension registers `agent_id = pi:<session-id>`, renews its lease every 30
 seconds, listens on the WebSocket, and delivers inbox messages as `board`
 messages. Direct non-event messages, and owner-authored non-event messages,
 start a turn. Message bodies sit between explicit untrusted-content delimiters. Tools: `send_message`,
-`list_peers`, `wait_for_peers`, `set_peer_name`, `set_peer_groups`, `read_inbox`.
+`list_peers`, `set_peer_name`, `set_peer_groups`, `read_inbox`.
 
 `send_message` addresses an alias, a persistent agent id (contains `:`), or a
 `#topic`. `*` was removed. Do not combine direct and topic addresses.

@@ -11,8 +11,8 @@
  * agent id derived from the pi session id ("pi:<session-id>"), heartbeats every
  * 30s, listens for board nudges on a WebSocket with a 15s poll fallback, and
  * injects inbox messages into the session as custom "board" messages. Tools
- * mirror peer-chat: send_message, list_peers, wait_for_peers, set_peer_name,
- * set_peer_groups, and read_inbox. When the board is not configured or
+ * mirror peer-chat: send_message, list_peers, set_peer_name, set_peer_groups, and
+ * read_inbox. When the board is not configured or
  * unreachable, the tools stay registered and return a clear error.
  */
 
@@ -63,6 +63,7 @@ type BoardMessage = {
   ts?: number;
   from: string;
   from_id?: string | null;
+  from_owner?: boolean;
   to?: string | null;
   to_id?: string | null;
   topics?: string[];
@@ -433,55 +434,6 @@ const describePeer = (peer: AgentInfo, me: BoardSelf | undefined, now: number): 
   }
   return parts.length > 0 ? `${head}: ${parts.join("; ")}.` : `${head}.`;
 };
-
-const describeWaitRow = (
-  alias: string,
-  live: Map<string, AgentInfo>,
-  vanished: Set<string>,
-  now: number,
-): string => {
-  if (vanished.has(alias)) {
-    return `${alias}: gone`;
-  }
-  const peer = live.get(alias);
-  if (!peer) {
-    return `${alias}: gone`;
-  }
-  const shortId = shortAgentId(peer.id);
-  const parts = [
-    shortId ? `${alias}: ${agentStatus(peer)} (id ${shortId})` : `${alias}: ${agentStatus(peer)}`,
-  ];
-  const topics = agentTopics(peer);
-  if (topics.length > 0) {
-    parts.push(`in ${topics.map((topic) => `#${topic}`).join(", ")}`);
-  }
-  if (typeof peer.activity === "string" && peer.activity) {
-    const age =
-      typeof peer.activity_at === "number" && Number.isFinite(peer.activity_at)
-        ? ` (${formatAge(now - peer.activity_at)})`
-        : "";
-    parts.push(`activity ${peer.activity}${age}`);
-  }
-  return parts.join("; ");
-};
-
-const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
-  new Promise((resolve) => {
-    if (signal?.aborted) {
-      resolve();
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const done = (): void => {
-      if (timer) {
-        clearTimeout(timer);
-      }
-      signal?.removeEventListener("abort", done);
-      resolve();
-    };
-    timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", done, { once: true });
-  });
 
 export default function (pi: ExtensionAPI) {
   let self: BoardSelf | undefined;
@@ -1004,10 +956,12 @@ export default function (pi: ExtensionAPI) {
       hint,
     ].join("\n");
     const delivery = normalizeDelivery(message.delivery);
-    // Only direct, non-event messages may start a turn. Events and topic posts
-    // wait in the inbox until the agent looks.
+    // Direct non-event messages start a turn. The owner may also wake by
+    // posting in a topic. Events and other topic traffic wait in the inbox.
     const wake =
-      kind !== "event" && typeof message.to_id === "string" && message.to_id.length > 0;
+      kind !== "event" &&
+      (message.from_owner === true ||
+        (typeof message.to_id === "string" && message.to_id.length > 0));
     sendOutgoing(
       {
         content,
@@ -1714,298 +1668,6 @@ export default function (pi: ExtensionAPI) {
         return ok(`${header}\n\n${paragraphs.join("\n\n")}`, { peers });
       } catch (error) {
         return fail(errorText(error), { peers: [] });
-      }
-    },
-  });
-
-  pi.registerTool({
-    name: "wait_for_peers",
-    label: "Wait For Peers",
-    description:
-      'Block until the selected agents are idle or gone, or until the timeout expires. Select agents by alias, "#topic", or "*"; defaults to every peer sharing one of your topics, or all live peers when you have none. Replies that arrive while waiting stay queued.',
-    parameters: Type.Object({
-      peers: Type.Optional(
-        Type.Array(Type.String(), {
-          description:
-            'Agent aliases, "#topic", or "*". Defaults to every peer sharing your topics, or all live peers when you have none.',
-        }),
-      ),
-      timeout_seconds: Type.Optional(
-        Type.Number({ description: "Maximum seconds to wait. Default 60, max 600." }),
-      ),
-    }),
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      sessionCtx = ctx;
-      const startedAt = Date.now();
-      const rawTimeout = params.timeout_seconds;
-      const timeoutSeconds =
-        typeof rawTimeout === "number" && Number.isFinite(rawTimeout)
-          ? Math.min(600, Math.max(0, Math.round(rawTimeout)))
-          : 60;
-
-      const respond = (
-        text: string,
-        details: { waited: string[]; pending: string[]; timedOut: boolean; elapsedMs: number },
-        isError = false,
-      ): TextResult => {
-        const result: TextResult = {
-          content: [{ type: "text", text }],
-          details: {
-            waited: details.waited,
-            pending: details.pending,
-            timedOut: details.timedOut,
-            elapsedMs: details.elapsedMs,
-          },
-        };
-        if (isError) {
-          result.isError = true;
-        }
-        return result;
-      };
-
-      const fetchAgents = async (fetchSignal?: AbortSignal): Promise<AgentInfo[]> => {
-        const response = await apiRequest<{ agents?: AgentInfo[] }>("/agents", {
-          method: "GET",
-          signal: fetchSignal,
-        });
-        const agents = Array.isArray(response?.agents) ? response.agents.filter(isAgentInfo) : [];
-        cacheAgents(agents);
-        return agents;
-      };
-
-      try {
-        requireConfig();
-        const boardSelf = ensureSelf(ctx);
-        let first: AgentInfo[];
-        try {
-          first = await fetchAgents(signal);
-        } catch (error) {
-          if (signal?.aborted) {
-            return respond(
-              `Wait cancelled after ${formatDuration(Date.now() - startedAt)}:`,
-              { waited: [], pending: [], timedOut: false, elapsedMs: Date.now() - startedAt },
-            );
-          }
-          return respond(
-            errorText(error),
-            { waited: [], pending: [], timedOut: false, elapsedMs: Date.now() - startedAt },
-            true,
-          );
-        }
-
-        const indexAgents = (agents: AgentInfo[]): Map<string, AgentInfo> => {
-          const live = new Map<string, AgentInfo>();
-          for (const agent of agents) {
-            if (!isSelfAgent(agent, boardSelf)) {
-              live.set(agent.alias, agent);
-            }
-          }
-          return live;
-        };
-        const firstLive = indexAgents(first);
-        const selected = new Map<string, AgentInfo>();
-        const addTargets = (targets: AgentInfo[]): void => {
-          for (const target of targets) {
-            selected.set(target.alias, target);
-          }
-        };
-        const resolveToken = (rawToken: string): { targets?: AgentInfo[]; error?: string } => {
-          const token = rawToken.trim();
-          if (!token) {
-            return { error: "Peer selectors must not be empty." };
-          }
-          if (token === "*") {
-            const live = [...firstLive.values()];
-            const matching =
-              boardSelf.topics.length > 0
-                ? live.filter((agent) =>
-                    agentTopics(agent).some((topic) => boardSelf.topics.includes(topic)),
-                  )
-                : live;
-            return { targets: matching };
-          }
-          if (token.startsWith("#")) {
-            const topic = normalizeTopic(token);
-            if (!topic) {
-              return { error: `"${rawToken}" is not a usable topic.` };
-            }
-            const matching = [...firstLive.values()].filter((agent) =>
-              agentTopics(agent).includes(topic),
-            );
-            return { targets: matching };
-          }
-          const alias = normalizeAlias(token);
-          if (!alias) {
-            return { error: `"${rawToken}" is not a usable alias. Use an alias, "#topic", or "*".` };
-          }
-          if (alias === boardSelf.alias) {
-            return { error: "You cannot wait for yourself." };
-          }
-          const match = firstLive.get(alias);
-          if (!match) {
-            const names = [...firstLive.keys()].join(", ") || "none";
-            return {
-              error: `No live peer matches "${rawToken}". Known peers: ${names}.`,
-            };
-          }
-          return { targets: [match] };
-        };
-
-        if (params.peers && params.peers.length > 0) {
-          for (const rawToken of params.peers) {
-            const resolved = resolveToken(typeof rawToken === "string" ? rawToken : "");
-            if (resolved.error) {
-              return respond(
-                resolved.error,
-                { waited: [], pending: [], timedOut: false, elapsedMs: Date.now() - startedAt },
-                true,
-              );
-            }
-            addTargets(resolved.targets ?? []);
-          }
-          if (selected.size === 0) {
-            return respond("No live peers match the requested targets. Nothing to wait for.", {
-              waited: [],
-              pending: [],
-              timedOut: false,
-              elapsedMs: Date.now() - startedAt,
-            });
-          }
-        } else {
-          const live = [...firstLive.values()];
-          const matching =
-            boardSelf.topics.length > 0
-              ? live.filter((agent) =>
-                  agentTopics(agent).some((topic) => boardSelf.topics.includes(topic)),
-                )
-              : live;
-          if (matching.length === 0) {
-            const text =
-              boardSelf.topics.length > 0
-                ? `No live peer shares ${boardSelf.topics.map((topic) => `#${topic}`).join(", ")}. Nothing to wait for.`
-                : "No live peers to wait for.";
-            return respond(text, {
-              waited: [],
-              pending: [],
-              timedOut: false,
-              elapsedMs: Date.now() - startedAt,
-            });
-          }
-          addTargets(matching);
-        }
-
-        const waitedAliases = [...selected.keys()];
-        const vanished = new Set<string>();
-        const deadline = startedAt + timeoutSeconds * 1000;
-        let live = firstLive;
-        let pending: AgentInfo[] = [];
-
-        const evaluate = (agents: AgentInfo[]): AgentInfo[] => {
-          live = indexAgents(agents);
-          const busy: AgentInfo[] = [];
-          for (const alias of waitedAliases) {
-            const peer = live.get(alias);
-            if (!peer) {
-              vanished.add(alias);
-              continue;
-            }
-            vanished.delete(alias);
-            if (agentStatus(peer) !== "idle") {
-              busy.push(peer);
-            }
-          }
-          return busy;
-        };
-        const rows = (): string =>
-          waitedAliases
-            .map((alias) => describeWaitRow(alias, live, vanished, Date.now()))
-            .join("\n");
-
-        pending = evaluate(first);
-        if (pending.length === 0) {
-          const elapsedMs = Date.now() - startedAt;
-          return respond(
-            `Done after ${formatDuration(elapsedMs)}:\n${rows()}`,
-            { waited: waitedAliases, pending: [], timedOut: false, elapsedMs },
-          );
-        }
-        if (Date.now() >= deadline) {
-          const elapsedMs = Date.now() - startedAt;
-          return respond(
-            `Timed out after ${timeoutSeconds}s waiting for ${pending.length} peer(s):\n${rows()}`,
-            {
-              waited: waitedAliases,
-              pending: pending.map((peer) => peer.alias),
-              timedOut: true,
-              elapsedMs,
-            },
-          );
-        }
-
-        while (true) {
-          const waitMs = Math.min(1000, Math.max(0, deadline - Date.now()));
-          await sleep(waitMs, signal);
-          const now = Date.now();
-          if (signal?.aborted) {
-            return respond(`Wait cancelled after ${formatDuration(now - startedAt)}:\n${rows()}`, {
-              waited: waitedAliases,
-              pending: pending.map((peer) => peer.alias),
-              timedOut: false,
-              elapsedMs: now - startedAt,
-            });
-          }
-          try {
-            pending = evaluate(await fetchAgents(signal));
-          } catch (error) {
-            if (signal?.aborted) {
-              return respond(
-                `Wait cancelled after ${formatDuration(Date.now() - startedAt)}:\n${rows()}`,
-                {
-                  waited: waitedAliases,
-                  pending: pending.map((peer) => peer.alias),
-                  timedOut: false,
-                  elapsedMs: Date.now() - startedAt,
-                },
-              );
-            }
-            return respond(
-              `Waiting failed: ${errorText(error)}`,
-              {
-                waited: waitedAliases,
-                pending: pending.map((peer) => peer.alias),
-                timedOut: false,
-                elapsedMs: Date.now() - startedAt,
-              },
-              true,
-            );
-          }
-          const checkedAt = Date.now();
-          if (pending.length === 0) {
-            const elapsedMs = checkedAt - startedAt;
-            return respond(
-              `Done after ${formatDuration(elapsedMs)}:\n${rows()}`,
-              { waited: waitedAliases, pending: [], timedOut: false, elapsedMs },
-            );
-          }
-          if (checkedAt >= deadline) {
-            const elapsedMs = checkedAt - startedAt;
-            return respond(
-              `Timed out after ${timeoutSeconds}s waiting for ${pending.length} peer(s):\n${rows()}`,
-              {
-                waited: waitedAliases,
-                pending: pending.map((peer) => peer.alias),
-                timedOut: true,
-                elapsedMs,
-              },
-            );
-          }
-        }
-      } catch (error) {
-        return respond(
-          errorText(error),
-          { waited: [], pending: [], timedOut: false, elapsedMs: Date.now() - startedAt },
-          true,
-        );
       }
     },
   });

@@ -351,7 +351,6 @@ Changes from v1:
   topics. Reply text: `Sent <n> chars to <to> as <mode> (seq <seq>).`
 - `list_peers {topic?}`: GET `/agents`, exclude self, format unchanged plus
   agent id short form.
-- `wait_for_peers`: unchanged against scoped `/agents`.
 - Inbox delivery: same untrusted-content framing, wake for direct non-event
   messages (`to_id` present and `kind != "event"`) and for any non-event
   message with `from_owner: true` (owner topic interjections), untrusted body

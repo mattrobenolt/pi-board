@@ -365,6 +365,9 @@ export class BoardDO {
       return errorResponse("forbidden", 403);
     }
 
+    // Listing peers does not revive a presence that /agents/bye cleared.
+    if (!(method === "GET" && rest === "/agents")) this.touchPresence(token);
+
     if (method === "GET" && rest === "/me") return this.handleMe(token);
 
     switch (`${method} ${rest}`) {
@@ -686,11 +689,24 @@ export class BoardDO {
     };
   }
 
+  private touchPresence(token: TokenRow): void {
+    if (token.kind === "publisher" || !token.agent_id) return;
+    const now = Date.now();
+    this.sql.exec(
+      "UPDATE agents SET last_seen = ? WHERE id = ? AND last_seen < ?",
+      now,
+      token.agent_id,
+      now - 15_000
+    );
+  }
+
   private agentVisibility(token: TokenRow): SqlFragment {
     if (token.kind === "owner") return { sql: "1 = 1", params: [] };
     if (!token.agent_id) return { sql: "1 = 0", params: [] };
     return {
       sql: `(a.id = ? OR EXISTS (
+        SELECT 1 FROM tokens ot WHERE ot.agent_id = a.id AND ot.kind = 'owner'
+      ) OR EXISTS (
         SELECT 1 FROM topic_members me
         JOIN topic_members them ON them.topic = me.topic
         WHERE me.agent_id = ? AND them.agent_id = a.id

@@ -14,6 +14,6 @@ test:
 dev port="8787":
     wrangler dev --port {{ port }}
 
-[doc("Deploy the worker to Cloudflare")]
+[doc("Deploy the worker to Cloudflare (immediate Durable Object code updates)")]
 deploy:
-    wrangler deploy
+    wrangler deploy --durable-objects-code-update-mode immediate
