@@ -1516,12 +1516,14 @@ export default function (pi: ExtensionAPI) {
     name: "send_message",
     label: "Send Board Message",
     description:
-      'Send a message on the board. Address an agent by alias, an agent id (contains ":"), or a topic with "#topic". Recipients get it as a board message that can steer, interrupt, or follow up.',
+      'Send a message on the board. Address an agent by alias, an agent id (contains ":"), or a topic with "#topic". Recipients get it as a board message that can steer, interrupt, or follow up. The recipient already sees your alias and agent id in the message header, so do not sign off or prefix the body with your name.',
     parameters: Type.Object({
       to: Type.String({
         description: 'Agent alias, agent id (contains ":"), or "#topic".',
       }),
-      message: Type.String({ description: "Text to send." }),
+      message: Type.String({
+        description: "Text to send. Skip self-identification; the header already shows the sender.",
+      }),
       delivery: Type.Optional(
         StringEnum(DELIVERY_MODES, {
           description:
