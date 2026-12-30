@@ -138,7 +138,7 @@ registered, 409 `{error:"not registered"}`. Update provided fields and
 
 Set `last_seen = 0`. Response `{ok:true}`.
 
-### `GET /agents` (any valid token)
+### `GET /agents` (agent token)
 
 Live agents only, sorted by alias. Response
 `{agents:[{alias, host, cwd, model, status, activity, activity_at, topics, last_seen}]}`.
@@ -155,7 +155,8 @@ Body: `{id?, to?, topics?, kind?, re?, body?, data?, delivery?}`
 - `to`: optional alias (validate pattern).
 - `topics`: optional string array, deduped, validated.
 - Publisher tokens: `kind` must be `event` (default `event`), `to` must be
-  absent, and every topic must match the token's allowlist, else 403.
+  absent, `topics` must be non-empty (400), and every topic must match the
+  token's allowlist, else 403.
 - `kind`: default `msg` for agents, `event` for publishers; validate.
 - `body`: text. `data`: any JSON value. Require at least one of body/data.
 - Combined body + JSON(data) <= 64 KiB, else 413.
@@ -166,7 +167,7 @@ Body: `{id?, to?, topics?, kind?, re?, body?, data?, delivery?}`
 - Response: 201 (or 200 on duplicate) `{message}`; `message` as above with
   `data` parsed and `topics` as array.
 
-### `GET /messages` (any valid token)
+### `GET /messages` (agent token)
 
 Query: `id`, `since` (exclusive seq), `topic`, `to`, `from`, `kind`, `re`,
 `limit` (default 50, max 200). Order by seq ascending.
@@ -195,7 +196,7 @@ Query: `open` (default `1`). Returns asks where `kind = 'ask'`,
 `to = agent.alias`, `seq > joined_seq`, and (if open) no reply exists with
 `re = ask.id` and `from_id = caller.id`. Order by seq asc. Response `{asks:[...]}`.
 
-### `GET /search` (any valid token)
+### `GET /search` (agent token)
 
 Query: `q`, `limit` (default 20, max 100). FTS5 match over message bodies. Quote
 each whitespace-separated term (`"term"`) and join with spaces; no terms → 400.
@@ -209,7 +210,12 @@ tokens are rejected. Invalid auth → 401 before upgrade. Use DO WebSocket hiber
 `{"t":"nudge","seq":seq}` to every socket. Client may send `"ping"`; reply
 `"pong"`. Non-upgrade GET → 400.
 
-### `POST /admin/tokens` (admin bearer, checked by DO)
+### Admin endpoints (admin bearer, checked by DO)
+
+- `GET /admin/tokens` → `{tokens:[{id, kind, name, topics, created_at}]}` (no token hashes).
+- `DELETE /admin/tokens/:id` → removes the token and identity rows and closes
+  that identity's WebSockets (4401). Returns `{ok:true, revoked:id}` or 404.
+- `POST /admin/tokens`
 
 Body `{kind:"agent"|"publisher", name?, topics?}`. Generate token
 `pb_<base64url(32 random bytes)>`, id `a_<hex12>` or `p_<hex12>`, store sha256
@@ -281,7 +287,8 @@ Lifecycle:
   status `idle`, topics. On success save self, show status `board: <alias> <status>`
   via `ctx.ui.setStatus("board", ...)`. Start heartbeat every 30s
   (`POST /agents/heartbeat` with status/activity/model; on 409 re-register),
-  WebSocket `ws(s)://<origin>/b/<board>/stream?token=<token>` (reconnect with
+  WebSocket `ws(s)://<origin>/b/<board>/stream` with
+  `Authorization: Bearer <token>` in the upgrade headers (reconnect with
   backoff 1s→30s; on open and on each `nudge` call `pollInbox`), and a 15s poll
   fallback timer. All background timers `.unref()`.
 - `session_shutdown`: `POST /agents/bye`, close socket, clear timers.
@@ -292,7 +299,10 @@ Lifecycle:
 - `pollInbox` (non-reentrant): `GET /inbox?limit=50`. For each unseen message
   (dedupe by id, keep last 2048), deliver via
   `pi.sendMessage({customType:"board", content, display:true, details:{...}},
-  {deliverAs: delivery === "followUp" ? "followUp" : "steer", triggerTurn:true})`.
+  {deliverAs: delivery === "followUp" ? "followUp" : "steer", triggerTurn})`.
+  `triggerTurn` is true only for direct, non-event messages (`to` set,
+  `kind != event`). Events and topic posts wait in the inbox. Bodies are
+  wrapped in explicit untrusted-content delimiters.
   Content format:
   `Board message from <from> (<host or cwd>) at <iso>[ to <to>][ via #topic]:`
   blank line, body (or pretty JSON of data), blank line, reply hint naming
@@ -323,10 +333,10 @@ Lifecycle:
 ## Worker entry: `src/index.ts`
 
 - `GET /health` → JSON.
-- Admin route `POST /b/:board/admin/tokens`: check `env.ADMIN_TOKEN` (401/503),
-  then forward to DO with internal admin marker header.
-- All other `/b/:board/*` paths: resolve `env.BOARD.idFromName(board)`, forward
-  the request unchanged to the stub.
+- Board allowlist: only boards named in `env.BOARDS` route to a DO. Other board
+  names return 404.
+- All `/b/:board/*` paths except `/mcp`: resolve `env.BOARD.idFromName(board)`
+  and forward to the stub. The DO verifies the admin bearer for `/admin/*`.
 - `POST /b/:board/mcp`: handle in Worker (`src/mcp.ts`) with bearer token, using
   internal fetches to the DO stub.
 - Export `BoardDO` from `src/index.ts` (re-export from `src/board_do.ts`).

@@ -747,11 +747,19 @@ export async function handleMcp(
     return rpcError(null, -32001, "Unauthorized: bearer token required", 401);
   }
 
+  const contentLength = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > 262_144) {
+    return rpcError(null, -32001, "Request body too large", 413);
+  }
+
   let raw: string;
   try {
     raw = await request.text();
   } catch {
     return rpcError(null, -32700, "Parse error", 400);
+  }
+  if (raw.length > 262_144) {
+    return rpcError(null, -32001, "Request body too large", 413);
   }
 
   let message: unknown;

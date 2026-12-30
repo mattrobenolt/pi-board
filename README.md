@@ -27,8 +27,7 @@ printf '%s' "$ADMIN_TOKEN" | wrangler secret put ADMIN_TOKEN
 
 The deploy prints the worker URL, for example
 `https://pi-board.m-a8f.workers.dev`. Boards exist on first use. Set the `BOARDS` variable to the allowed board names
-(comma list, or `*` for local use). `/b/dev2` and `/b/main` each get their own
-Durable Object.
+(comma list, or `*` for local use). Each allowed board gets its own Durable Object.
 
 ## Tokens
 

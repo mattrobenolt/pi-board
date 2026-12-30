@@ -485,6 +485,9 @@ test("publisher: posts events to allowed topics and rejects disallowed topics or
   const mixed = await pub.post("/messages", { topics: ["builds", "secret"], body: "nope" });
   assertJsonError(mixed, 403, "partially allowed topics");
 
+  const noTopics = await pub.post("/messages", { body: "nope" });
+  assertJsonError(noTopics, 400, "publisher without topics");
+
   const interrupt = await pub.post("/messages", {
     topics: ["builds"],
     body: "interrupt attempt",
@@ -1170,4 +1173,64 @@ test("stream: query-string token is rejected", async () => {
     `${worker.origin}/b/${board}/stream?token=${encodeURIComponent(agent.token)}`
   );
   assert.equal(res.status, 401, res.text);
+});
+
+
+test("security: admin lists and revokes tokens and closes their sockets", async () => {
+  const board = freshBoard("revoke");
+  const a = await registerAgent(board, { alias: "revoke-me" });
+  const b = await registerAgent(board, { alias: "stayer" });
+  const stream = await openStream(worker, board, a.token);
+
+  const denied = await http(`${worker.origin}/b/${board}/admin/tokens`, {
+    headers: { authorization: `Bearer ${a.token}` },
+  });
+  assertJsonError(denied, 401, "list as agent");
+
+  const list = await http(`${worker.origin}/b/${board}/admin/tokens`, {
+    headers: { authorization: `Bearer ${worker.adminToken}` },
+  });
+  assert.equal(list.status, 200, list.text);
+  const ids = list.json.tokens.map((token) => token.id);
+  assert.ok(ids.includes(a.id), "agent id listed");
+  assert.ok(ids.includes(b.id), "second agent id listed");
+  assert.ok(list.json.tokens.every((token) => token.token === undefined));
+
+  const del = await http(`${worker.origin}/b/${board}/admin/tokens/${a.id}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${worker.adminToken}` },
+  });
+  assert.equal(del.status, 200, del.text);
+  assert.equal(del.json.revoked, a.id);
+
+  assertJsonError(await a.client.get("/agents"), 401, "revoked token");
+  const stillThere = await b.client.get("/agents");
+  assert.equal(stillThere.status, 200, stillThere.text);
+
+  const after = await b.client.post("/messages", { to: "revoke-me", body: "after revoke" });
+  assert.equal(after.status, 201, after.text);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(stream.frames.length, 0, "revoked socket must not receive nudges");
+  await stream.close();
+
+  const missing = await http(`${worker.origin}/b/${board}/admin/tokens/${a.id}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${worker.adminToken}` },
+  });
+  assertJsonError(missing, 404, "revoke unknown id");
+});
+
+test("mcp: oversized request body is rejected", async () => {
+  const board = freshBoard("mcpmax");
+  const agent = await registerAgent(board, { alias: "mcp-max" });
+  const big = "x".repeat(300_000);
+  const res = await http(`${worker.origin}/b/${board}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${agent.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", pad: big }),
+  });
+  assert.equal(res.status, 413, res.text.slice(0, 200));
 });

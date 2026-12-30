@@ -261,8 +261,11 @@ export class BoardDO {
     let rest = "/" + parts.slice(2).join("/");
     if (rest.length > 1 && rest.endsWith("/")) rest = rest.slice(0, -1);
 
-    if (rest === "/admin/tokens" && method === "POST") {
-      return this.handleAdminTokens(request);
+    if (rest === "/admin/tokens" && (method === "GET" || method === "POST")) {
+      return method === "GET" ? this.handleAdminListTokens(request) : this.handleAdminTokens(request);
+    }
+    if (rest.startsWith("/admin/tokens/") && method === "DELETE") {
+      return this.handleAdminRevokeToken(request, decodeURIComponent(rest.slice("/admin/tokens/".length)));
     }
 
     if (rest === "/stream" && method === "GET") {
@@ -337,13 +340,71 @@ export class BoardDO {
 
   // ---- Admin token minting --------------------------------------------
 
-  private async handleAdminTokens(request: Request): Promise<Response> {
+  private async requireAdmin(request: Request): Promise<Response | null> {
     const expected = this.env.ADMIN_TOKEN;
     if (!expected) return errorResponse("admin token not configured", 503);
     const raw = bearerToken(request);
     if (!raw) return errorResponse("unauthorized", 401);
     const [got, want] = await Promise.all([sha256Hex(raw), sha256Hex(expected)]);
     if (got !== want) return errorResponse("unauthorized", 401);
+    return null;
+  }
+
+  private async handleAdminListTokens(request: Request): Promise<Response> {
+    const denied = await this.requireAdmin(request);
+    if (denied) return denied;
+    const rows = this.sql
+      .exec("SELECT id, kind, name, topics, created_at FROM tokens ORDER BY created_at ASC")
+      .toArray() as unknown as Array<{
+      id: string;
+      kind: string;
+      name: string | null;
+      topics: string;
+      created_at: number;
+    }>;
+    const tokens = rows.map((row) => {
+      let topics: string[] = [];
+      try {
+        const parsed = JSON.parse(row.topics);
+        if (Array.isArray(parsed)) topics = parsed.filter((t): t is string => typeof t === "string");
+      } catch {
+        topics = [];
+      }
+      return {
+        id: row.id,
+        kind: row.kind,
+        name: row.name ?? null,
+        topics,
+        created_at: Number(row.created_at),
+      };
+    });
+    return json({ tokens });
+  }
+
+  private async handleAdminRevokeToken(request: Request, id: string): Promise<Response> {
+    const denied = await this.requireAdmin(request);
+    if (denied) return denied;
+    if (!id) return errorResponse("missing id", 400);
+    const existing = this.sql.exec("SELECT id FROM tokens WHERE id = ?", id).toArray();
+    if (!existing.length) return errorResponse("not found", 404);
+    this.sql.exec("DELETE FROM tokens WHERE id = ?", id);
+    this.sql.exec("DELETE FROM agents WHERE id = ?", id);
+    this.sql.exec("DELETE FROM subscriptions WHERE agent_id = ?", id);
+    this.sql.exec("DELETE FROM cursors WHERE agent_id = ?", id);
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        const attachment = ws.deserializeAttachment() as { id?: string } | null;
+        if (attachment && attachment.id === id) ws.close(4401, "revoked");
+      } catch {
+        // socket already gone
+      }
+    }
+    return json({ ok: true, revoked: id });
+  }
+
+  private async handleAdminTokens(request: Request): Promise<Response> {
+    const denied = await this.requireAdmin(request);
+    if (denied) return denied;
     const parsed = await readJson(request);
     if (!parsed.ok) return parsed.response;
     const body = parsed.value;
@@ -762,8 +823,11 @@ export class BoardDO {
         if (!topics.includes(topic)) topics.push(topic);
       }
     }
-    if (token.kind === "publisher" && !topics.every((topic) => topicAllowed(topic, token.topics))) {
-      return errorResponse("topic not allowed", 403);
+    if (token.kind === "publisher") {
+      if (topics.length === 0) return errorResponse("topics required", 400);
+      if (!topics.every((topic) => topicAllowed(topic, token.topics))) {
+        return errorResponse("topic not allowed", 403);
+      }
     }
 
     let kind: MessageKind;

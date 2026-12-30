@@ -12,6 +12,6 @@
       "new_sqlite_classes": ["BoardDO"],
     },
   ],
-  "vars": { "BOARDS": "dev2,main" },
+  "vars": { "BOARDS": "dev2" },
   "observability": { "enabled": true, "redact_query_string": true },
 }
