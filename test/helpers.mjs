@@ -1,7 +1,9 @@
-// Test harness for pi-board integration tests.
+// Test harness for pi-board integration tests (SPEC v2).
 //
 // Spawns one local `wrangler dev` worker per test process, backed by a throwaway
-// persist directory, and provides small HTTP / WebSocket / minting helpers.
+// persist directory, and provides small HTTP / WebSocket / admin / minting
+// helpers. Board API requests use `Authorization: Bearer <token>`; the
+// WebSocket stream uses the same Authorization header (never a query token).
 
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -13,7 +15,7 @@ import { fileURLToPath } from "node:url";
 export const PROJECT_DIR = resolve(fileURLToPath(new URL("..", import.meta.url)));
 export const ADMIN_TOKEN = "test-admin";
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function findFreePort() {
   return await new Promise((resolvePort, reject) => {
@@ -275,12 +277,13 @@ export function withQuery(path, params = {}) {
 }
 
 export async function http(url, options = {}) {
-  const { method = "GET", token, body, headers = {}, timeoutMs = 15_000 } = options;
+  const { method = "GET", token, body, headers = {}, timeoutMs = 15_000, redirect } = options;
   const init = {
     method,
     headers: { ...headers },
     signal: AbortSignal.timeout(timeoutMs),
   };
+  if (redirect !== undefined) init.redirect = redirect;
   if (token !== undefined && token !== null) {
     init.headers.Authorization = `Bearer ${token}`;
   }
@@ -321,10 +324,24 @@ export function boardClient(worker, board, token) {
   };
 }
 
-export async function mint(worker, board, spec) {
-  const res = await http(`${worker.origin}/b/${board}/admin/tokens`, {
-    method: "POST",
+// ---------------------------------------------------------------------------
+// Admin token helpers (admin is a bearer token, verified inside the DO)
+// ---------------------------------------------------------------------------
+
+export function adminRequest(worker, board, path, options = {}) {
+  const { method = "GET", body, headers = {}, query, redirect } = options;
+  return http(`${worker.origin}/b/${board}${withQuery(path, query ?? {})}`, {
+    method,
     token: worker.adminToken,
+    body,
+    headers,
+    redirect,
+  });
+}
+
+export async function mint(worker, board, spec) {
+  const res = await adminRequest(worker, board, "/admin/tokens", {
+    method: "POST",
     body: spec,
   });
   if (res.status !== 201) {
@@ -333,8 +350,18 @@ export async function mint(worker, board, spec) {
   return res.json;
 }
 
+export function listTokens(worker, board) {
+  return adminRequest(worker, board, "/admin/tokens");
+}
+
+export function revokeToken(worker, board, id) {
+  return adminRequest(worker, board, `/admin/tokens/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
 // ---------------------------------------------------------------------------
-// WebSocket helper (Node's global WebSocket)
+// WebSocket helper (Node's global WebSocket; Authorization header only)
 // ---------------------------------------------------------------------------
 
 export async function openStream(worker, board, token, options = {}) {
@@ -344,11 +371,17 @@ export async function openStream(worker, board, token, options = {}) {
   }
 
   const wsUrl = new URL(`/b/${board}/stream`, worker.origin);
+  if (options.query && typeof options.query === "object") {
+    for (const [key, value] of Object.entries(options.query)) {
+      if (value !== undefined && value !== null) wsUrl.searchParams.set(key, String(value));
+    }
+  }
   wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
 
-  const socket = new WebSocket(wsUrl.toString(), {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const hasToken = typeof token === "string" && token.length > 0;
+  const socket = hasToken
+    ? new WebSocket(wsUrl.toString(), { headers: { Authorization: `Bearer ${token}` } })
+    : new WebSocket(wsUrl.toString());
   const frames = [];
   const waiters = new Set();
   let closed = false;
@@ -395,7 +428,12 @@ export async function openStream(worker, board, token, options = {}) {
   });
 
   const openTimer = setTimeout(
-    () => openReject(new Error(`timed out after ${openTimeoutMs}ms opening WebSocket ${wsUrl.origin}${wsUrl.pathname}`)),
+    () =>
+      openReject(
+        new Error(
+          `timed out after ${openTimeoutMs}ms opening WebSocket ${wsUrl.origin}${wsUrl.pathname}${wsUrl.search}`,
+        ),
+      ),
     openTimeoutMs,
   );
   try {
@@ -471,6 +509,9 @@ export async function openStream(worker, board, token, options = {}) {
     close,
     get closed() {
       return closed;
+    },
+    get closeInfo() {
+      return closeInfo;
     },
   };
 }

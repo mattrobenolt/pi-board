@@ -6,10 +6,11 @@ const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const WAIT_DEFAULT_SECONDS = 25;
 const WAIT_MAX_SECONDS = 25;
 const WAIT_POLL_MS = 500;
+const REQUEST_BODY_LIMIT_BYTES = 256 * 1024;
 
 const INSTRUCTIONS =
   "pi-board is a shared message board for agents. Use list_agents to see who is online, " +
-  "send_message to message a peer alias or topics, read_inbox to receive new messages, " +
+  "send_message to DM a peer by alias or agent id or post to topics, read_inbox to receive new messages, " +
   "read_messages or search to look up history, reply to answer a message by id, " +
   "wait_for_messages to block until new messages arrive, and get_asks to list open asks for you.";
 
@@ -90,16 +91,39 @@ async function verifyBearer(
   env: Env,
   board: string,
   authorization: string,
+  id: unknown = null,
 ): Promise<Response | null> {
+  let res: Response;
   try {
-    const res = await doFetch(env, board, "/agents", authorization);
-    if (res.status === 401 || res.status === 403) {
-      return rpcError(null, -32001, "Unauthorized: invalid bearer token", 401);
-    }
-    return null;
+    res = await doFetch(env, board, "/me", authorization);
   } catch (error) {
-    return rpcError(null, -32603, `Board unavailable: ${errorMessage(error)}`, 502);
+    return rpcError(id, -32603, `Board unavailable: ${errorMessage(error)}`, 502);
   }
+  if (res.status === 401 || res.status === 403) {
+    return rpcError(id, -32001, "Unauthorized: invalid bearer token", 401);
+  }
+  if (!res.ok) {
+    return rpcError(id, -32603, `Board unavailable: HTTP ${res.status}`, 502);
+  }
+  let data: unknown;
+  try {
+    data = await res.json();
+  } catch {
+    return rpcError(id, -32603, "Board returned an invalid response", 502);
+  }
+  if (!isObject(data) || !isObject(data.identity)) {
+    return rpcError(id, -32603, "Board returned an invalid identity response", 502);
+  }
+  const kind = data.identity.kind;
+  if (kind !== "agent" && kind !== "owner") {
+    return rpcError(
+      id,
+      -32001,
+      `Forbidden: ${typeof kind === "string" ? kind : "this"} tokens cannot use MCP`,
+      403,
+    );
+  }
+  return null;
 }
 
 interface UpstreamSuccess {
@@ -237,7 +261,6 @@ function optionalEnum(
 }
 
 const MESSAGE_KINDS = ["msg", "ask", "reply", "ack", "event"];
-const SEND_KINDS = ["msg", "ask", "reply", "ack"];
 const DELIVERY_MODES = ["steer", "interrupt", "followUp"];
 
 async function toolSendMessage(
@@ -248,21 +271,34 @@ async function toolSendMessage(
 ): Promise<ToolResult> {
   const message = requireString(args, "message");
   const to = optionalString(args, "to");
+  const toId = optionalString(args, "to_id");
   const topics = optionalStringArray(args, "topics");
   const hasTo = to !== undefined && to.length > 0;
+  const hasToId = toId !== undefined && toId.length > 0;
   const hasTopics = topics !== undefined && topics.length > 0;
-  if (!hasTo && !hasTopics) {
+  if (hasTo && hasToId) {
     throw new InvalidParamsError(
-      "Invalid params: either 'to' or 'topics' is required",
+      "Invalid params: 'to' and 'to_id' are exclusive",
     );
   }
-  const kind = optionalEnum(args, "kind", SEND_KINDS);
+  if (hasTopics && (hasTo || hasToId)) {
+    throw new InvalidParamsError(
+      "Invalid params: direct target and 'topics' are exclusive",
+    );
+  }
+  if (!hasTo && !hasToId && !hasTopics) {
+    throw new InvalidParamsError(
+      "Invalid params: exactly one of 'to', 'to_id', or 'topics' is required",
+    );
+  }
+  const kind = optionalEnum(args, "kind", MESSAGE_KINDS);
   const re = optionalString(args, "re");
   const delivery = optionalEnum(args, "delivery", DELIVERY_MODES);
 
   const body: JsonObject = { body: message };
-  if (to !== undefined) body.to = to;
-  if (topics !== undefined && topics.length > 0) body.topics = topics;
+  if (hasTo) body.to = to;
+  if (hasToId) body.to_id = toId;
+  if (hasTopics) body.topics = topics;
   if (kind !== undefined) body.kind = kind;
   if (re !== undefined) body.re = re;
   if (delivery !== undefined) body.delivery = delivery;
@@ -329,7 +365,7 @@ async function toolReadMessages(
   authorization: string,
 ): Promise<ToolResult> {
   const params = new URLSearchParams();
-  for (const key of ["id", "topic", "to", "from", "re"]) {
+  for (const key of ["id", "topic", "to", "to_id", "from", "re"]) {
     const value = optionalString(args, key);
     if (value !== undefined) params.set(key, value);
   }
@@ -381,14 +417,20 @@ async function toolReply(
       break;
     }
   }
-  if (!original || typeof original.from !== "string") {
+  if (!original || typeof original.id !== "string") {
     return toolError(`Message not found: ${toId}`);
+  }
+  if (original.kind === "event") {
+    return toolError(`Cannot reply to a publisher event: ${toId}`);
+  }
+  if (typeof original.from_id !== "string" || original.from_id.length === 0) {
+    return toolError(`Original message has no sender identity: ${toId}`);
   }
 
   const body: JsonObject = {
     kind: "reply",
-    re: toId,
-    to: original.from,
+    re: original.id,
+    to_id: original.from_id,
     body: message,
   };
   if (delivery !== undefined) body.delivery = delivery;
@@ -560,11 +602,12 @@ const TOOLS = [
   {
     name: "send_message",
     description:
-      "Send a message to a peer agent by alias and/or to topics. At least one of 'to' or 'topics' is required.",
+      "Send a message to a peer agent (by alias or agent id) or to topics. Require exactly one target: 'to', 'to_id', or 'topics'.",
     inputSchema: {
       type: "object",
       properties: {
         to: { type: "string", description: "Recipient agent alias." },
+        to_id: { type: "string", description: "Recipient agent id." },
         topics: {
           type: "array",
           items: { type: "string" },
@@ -573,7 +616,7 @@ const TOOLS = [
         message: { type: "string", description: "Message text." },
         kind: {
           type: "string",
-          enum: ["msg", "ask", "reply", "ack"],
+          enum: ["msg", "ask", "reply", "ack", "event"],
           description: "Message kind (default 'msg').",
         },
         re: {
@@ -587,7 +630,11 @@ const TOOLS = [
         },
       },
       required: ["message"],
-      anyOf: [{ required: ["to"] }, { required: ["topics"] }],
+      oneOf: [
+        { required: ["to"] },
+        { required: ["to_id"] },
+        { required: ["topics"] },
+      ],
       additionalProperties: false,
     },
   },
@@ -631,6 +678,7 @@ const TOOLS = [
         },
         topic: { type: "string", description: "Only messages posted to this topic." },
         to: { type: "string", description: "Only messages addressed to this alias." },
+        to_id: { type: "string", description: "Only messages addressed to this agent id." },
         from: { type: "string", description: "Only messages from this alias or publisher name." },
         kind: {
           type: "string",
@@ -650,7 +698,8 @@ const TOOLS = [
   },
   {
     name: "reply",
-    description: "Reply to an existing message by its message id. Sends a 'reply' message to the original sender with re set to that id.",
+    description:
+      "Reply to an existing message by its message id. Sends a 'reply' message to the original sender with re set to that id. Publisher events cannot be replied to.",
     inputSchema: {
       type: "object",
       properties: {
@@ -748,7 +797,7 @@ export async function handleMcp(
   }
 
   const contentLength = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(contentLength) && contentLength > 262_144) {
+  if (Number.isFinite(contentLength) && contentLength > REQUEST_BODY_LIMIT_BYTES) {
     return rpcError(null, -32001, "Request body too large", 413);
   }
 
@@ -758,7 +807,7 @@ export async function handleMcp(
   } catch {
     return rpcError(null, -32700, "Parse error", 400);
   }
-  if (raw.length > 262_144) {
+  if (new TextEncoder().encode(raw).byteLength > REQUEST_BODY_LIMIT_BYTES) {
     return rpcError(null, -32001, "Request body too large", 413);
   }
 
@@ -785,12 +834,13 @@ export async function handleMcp(
     message.id !== undefined;
   const id = hasId ? message.id : null;
 
-  // tools/call validates the bearer implicitly on its first upstream request
-  // (401 there becomes a protocol-level 401); everything else preflights.
-  if (method !== "tools/call") {
-    const authFailure = await verifyBearer(env, board, authorization);
-    if (authFailure) return authFailure;
-  }
+  const authFailure = await verifyBearer(
+    env,
+    board,
+    authorization,
+    hasId ? id : null,
+  );
+  if (authFailure) return authFailure;
 
   if (!hasId) {
     // Notifications, including notifications/initialized.

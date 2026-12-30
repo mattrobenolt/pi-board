@@ -4,15 +4,21 @@ import type {
   Env,
   Message,
   MessageKind,
+  TokenKind,
+  TopicVisibility,
 } from "./types.ts";
 import {
   DEFAULT_LIMIT,
   MAX_BODY_BYTES,
   MAX_LIMIT,
+  MAX_REQUEST_BYTES,
   PRESENCE_TTL_MS,
+  RATE_LIMIT_MAX_MESSAGES,
+  RATE_LIMIT_WINDOW_MS,
   TOPIC_PATTERN,
   errorResponse,
   json,
+  normalizeAgentId,
   normalizeAlias,
   normalizeTopic,
 } from "./types.ts";
@@ -20,14 +26,16 @@ import {
 const KINDS: readonly MessageKind[] = ["msg", "ask", "reply", "ack", "event"];
 const STATUSES: readonly AgentStatus[] = ["idle", "working", "blocked"];
 const DELIVERIES: readonly DeliveryMode[] = ["steer", "interrupt", "followUp"];
+const TEXT_ENCODER = new TextEncoder();
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS tokens (
     hash TEXT PRIMARY KEY,
-    id TEXT NOT NULL,
+    id TEXT NOT NULL UNIQUE,
     kind TEXT NOT NULL,
     name TEXT,
     topics TEXT NOT NULL DEFAULT '[]',
+    agent_id TEXT,
     created_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS agents (
@@ -43,6 +51,21 @@ const SCHEMA = [
     registered_at INTEGER NOT NULL,
     last_seen INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS topics (
+    name TEXT PRIMARY KEY,
+    visibility TEXT NOT NULL DEFAULT 'private',
+    created_by TEXT,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS topic_members (
+    topic TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member',
+    since_seq INTEGER NOT NULL,
+    added_by TEXT,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (topic, agent_id)
+  )`,
   `CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -50,6 +73,7 @@ const SCHEMA = [
     "from" TEXT NOT NULL,
     from_id TEXT NOT NULL,
     "to" TEXT,
+    to_id TEXT,
     kind TEXT NOT NULL DEFAULT 'msg',
     re TEXT,
     body TEXT,
@@ -57,22 +81,11 @@ const SCHEMA = [
     delivery TEXT NOT NULL DEFAULT 'steer'
   )`,
   `CREATE TABLE IF NOT EXISTS message_topics (
-    message_seq INTEGER NOT NULL,
-    topic TEXT NOT NULL,
+    message_seq INTEGER NOT NULL, topic TEXT NOT NULL,
     PRIMARY KEY (message_seq, topic)
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_message_topics_topic_seq
-    ON message_topics (topic, message_seq)`,
-  `CREATE TABLE IF NOT EXISTS subscriptions (
-    agent_id TEXT NOT NULL,
-    topic TEXT NOT NULL,
-    since_seq INTEGER NOT NULL,
-    PRIMARY KEY (agent_id, topic)
-  )`,
-  `CREATE TABLE IF NOT EXISTS cursors (
-    agent_id TEXT PRIMARY KEY,
-    seq INTEGER NOT NULL
-  )`,
+  `CREATE INDEX IF NOT EXISTS idx_message_topics_topic ON message_topics (topic, message_seq)`,
+  `CREATE TABLE IF NOT EXISTS cursors (agent_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -93,9 +106,10 @@ const SCHEMA = [
 interface TokenRow {
   hash: string;
   id: string;
-  kind: "agent" | "publisher";
+  kind: TokenKind;
   name: string | null;
   topics: string[];
+  agent_id: string | null;
 }
 
 interface AgentRow {
@@ -112,6 +126,22 @@ interface AgentRow {
   last_seen: number;
 }
 
+interface TopicRow {
+  name: string;
+  visibility: string;
+  created_by: string | null;
+  created_at: number;
+}
+
+interface TopicMemberRow {
+  topic: string;
+  agent_id: string;
+  role: string;
+  since_seq: number;
+  added_by: string | null;
+  added_at: number;
+}
+
 interface MessageRow {
   seq: number;
   id: string;
@@ -119,6 +149,7 @@ interface MessageRow {
   from: string;
   from_id: string;
   to: string | null;
+  to_id: string | null;
   kind: string;
   re: string | null;
   body: string | null;
@@ -126,16 +157,22 @@ interface MessageRow {
   delivery: string;
 }
 
-interface SubscriptionRow {
-  topic: string;
-  since_seq: number;
-}
-
 type ParsedJson = { ok: true; value: Record<string, unknown> } | { ok: false; response: Response };
 
+interface SqlFragment {
+  sql: string;
+  params: unknown[];
+}
+
 async function readJson(request: Request): Promise<ParsedJson> {
+  const contentLength = Number(request.headers.get("content-length") ?? "");
+  if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
+    return { ok: false, response: errorResponse("payload too large", 413) };
+  }
   const text = await request.text();
-  if (text.length > 262_144) return { ok: false, response: errorResponse("payload too large", 413) };
+  if (TEXT_ENCODER.encode(text).byteLength > MAX_REQUEST_BYTES) {
+    return { ok: false, response: errorResponse("payload too large", 413) };
+  }
   if (!text.trim()) return { ok: true, value: {} };
   try {
     const value = JSON.parse(text);
@@ -157,7 +194,7 @@ function bearerToken(request: Request): string | null {
 }
 
 async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  const digest = await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(value));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
@@ -183,6 +220,25 @@ function base64url(bytes: Uint8Array): string {
 function randomHex(byteLength: number): string {
   const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function decodeSegment(raw: string): string | undefined {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseStringArray(raw: unknown): string[] {
+  if (typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.filter((item): item is string => typeof item === "string");
+  } catch {
+    // fall through
+  }
+  return [];
 }
 
 function normalizeAllowlistEntry(raw: string): string | undefined {
@@ -227,6 +283,7 @@ export class BoardDO {
   private readonly ctx: DurableObjectState;
   private readonly env: Env;
   private readonly sql: SqlStorage;
+  private readonly sockets = new Map<WebSocket, { id: string; token_id: string }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
@@ -239,6 +296,31 @@ export class BoardDO {
 
   private initSchema(): void {
     for (const statement of SCHEMA) this.sql.exec(statement);
+
+    const tokenColumns = this.sql.exec("PRAGMA table_info(tokens)").toArray() as Array<{ name?: string }>;
+    if (!tokenColumns.some((column) => column.name === "agent_id")) {
+      this.sql.exec("ALTER TABLE tokens ADD COLUMN agent_id TEXT");
+      // Old agent/owner tokens were bound to their token id (v1 agent id = token id).
+      this.sql.exec("UPDATE tokens SET agent_id = id WHERE kind IN ('agent', 'owner')");
+    }
+
+    const messageColumns = this.sql.exec("PRAGMA table_info(messages)").toArray() as Array<{ name?: string }>;
+    if (!messageColumns.some((column) => column.name === "to_id")) {
+      this.sql.exec("ALTER TABLE messages ADD COLUMN to_id TEXT");
+      // Best-effort backfill of old alias-addressed direct messages.
+      this.sql.exec(
+        `UPDATE messages
+         SET to_id = (
+           SELECT a.id FROM agents a
+           WHERE a.alias = messages."to"
+           ORDER BY a.last_seen DESC
+           LIMIT 1
+         )
+         WHERE to_id IS NULL AND "to" IS NOT NULL`
+      );
+    }
+
+    this.sql.exec("DROP TABLE IF EXISTS subscriptions");
   }
 
   // ---- HTTP entrypoint -------------------------------------------------
@@ -265,20 +347,25 @@ export class BoardDO {
       return method === "GET" ? this.handleAdminListTokens(request) : this.handleAdminTokens(request);
     }
     if (rest.startsWith("/admin/tokens/") && method === "DELETE") {
-      return this.handleAdminRevokeToken(request, decodeURIComponent(rest.slice("/admin/tokens/".length)));
+      return this.handleAdminRevokeToken(request, rest.slice("/admin/tokens/".length));
     }
 
     if (rest === "/stream" && method === "GET") {
-      return this.handleStream(request, url);
+      return this.handleStream(request);
     }
 
     const token = await this.authenticate(request);
     if (!token) return errorResponse("unauthorized", 401);
 
-    // Publishers are write-only: they may post events and nothing else.
-    if (token.kind !== "agent" && !(method === "POST" && rest === "/messages")) {
-      return errorResponse("agent token required", 403);
+    // Publishers are write-only producers: POST /messages (and GET /me, for
+    // identity introspection) are their only allowed routes.
+    const publisherAllowed =
+      (method === "POST" && rest === "/messages") || (method === "GET" && rest === "/me");
+    if (token.kind === "publisher" && !publisherAllowed) {
+      return errorResponse("forbidden", 403);
     }
+
+    if (method === "GET" && rest === "/me") return this.handleMe(token);
 
     switch (`${method} ${rest}`) {
       case "POST /agents/register":
@@ -302,8 +389,23 @@ export class BoardDO {
       case "GET /search":
         return this.handleSearch(url, token);
       default:
-        return errorResponse("not found", 404);
+        break;
     }
+
+    if (rest === "/topics") {
+      if (method === "GET") return this.handleListTopics(token);
+      if (method === "POST") return this.handleCreateTopic(request, token);
+    }
+    if (method === "POST") {
+      const match = /^\/topics\/(.+)\/members$/.exec(rest);
+      if (match) return this.handleAddMember(request, token, match[1]);
+    }
+    if (method === "DELETE") {
+      const match = /^\/topics\/(.+)\/members\/([^/]+)$/.exec(rest);
+      if (match) return this.handleRemoveMember(token, match[1], match[2]);
+    }
+
+    return errorResponse("not found", 404);
   }
 
   // ---- Auth ------------------------------------------------------------
@@ -317,24 +419,27 @@ export class BoardDO {
   private async tokenByValue(raw: string): Promise<TokenRow | null> {
     const hash = await sha256Hex(raw);
     const row = this.sql
-      .exec("SELECT hash, id, kind, name, topics FROM tokens WHERE hash = ?", hash)
+      .exec("SELECT hash, id, kind, name, topics, agent_id FROM tokens WHERE hash = ?", hash)
       .toArray()[0] as
-      | { hash: string; id: string; kind: string; name: string | null; topics: string }
+      | {
+          hash: string;
+          id: string;
+          kind: string;
+          name: string | null;
+          topics: string;
+          agent_id: string | null;
+        }
       | undefined;
     if (!row) return null;
-    let topics: string[] = [];
-    try {
-      const parsed = JSON.parse(row.topics);
-      if (Array.isArray(parsed)) topics = parsed.filter((t): t is string => typeof t === "string");
-    } catch {
-      topics = [];
-    }
+    const kind: TokenKind =
+      row.kind === "publisher" ? "publisher" : row.kind === "owner" ? "owner" : "agent";
     return {
       hash: row.hash,
       id: row.id,
-      kind: row.kind === "publisher" ? "publisher" : "agent",
+      kind,
       name: row.name ?? null,
-      topics,
+      topics: parseStringArray(row.topics),
+      agent_id: row.agent_id ? String(row.agent_id) : null,
     };
   }
 
@@ -354,52 +459,79 @@ export class BoardDO {
     const denied = await this.requireAdmin(request);
     if (denied) return denied;
     const rows = this.sql
-      .exec("SELECT id, kind, name, topics, created_at FROM tokens ORDER BY created_at ASC")
+      .exec(
+        "SELECT id, kind, name, topics, created_at, agent_id FROM tokens ORDER BY created_at ASC, rowid ASC"
+      )
       .toArray() as unknown as Array<{
       id: string;
       kind: string;
       name: string | null;
       topics: string;
       created_at: number;
+      agent_id: string | null;
     }>;
-    const tokens = rows.map((row) => {
-      let topics: string[] = [];
-      try {
-        const parsed = JSON.parse(row.topics);
-        if (Array.isArray(parsed)) topics = parsed.filter((t): t is string => typeof t === "string");
-      } catch {
-        topics = [];
-      }
-      return {
-        id: row.id,
-        kind: row.kind,
-        name: row.name ?? null,
-        topics,
-        created_at: Number(row.created_at),
-      };
-    });
+    const tokens = rows.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      name: row.name ?? null,
+      topics: parseStringArray(row.topics),
+      created_at: Number(row.created_at),
+      agent_id: row.agent_id === null || row.agent_id === undefined ? null : String(row.agent_id),
+    }));
     return json({ tokens });
   }
 
-  private async handleAdminRevokeToken(request: Request, id: string): Promise<Response> {
+  private async handleAdminRevokeToken(request: Request, rawId: string): Promise<Response> {
     const denied = await this.requireAdmin(request);
     if (denied) return denied;
-    if (!id) return errorResponse("missing id", 400);
-    const existing = this.sql.exec("SELECT id FROM tokens WHERE id = ?", id).toArray();
-    if (!existing.length) return errorResponse("not found", 404);
-    this.sql.exec("DELETE FROM tokens WHERE id = ?", id);
-    this.sql.exec("DELETE FROM agents WHERE id = ?", id);
-    this.sql.exec("DELETE FROM subscriptions WHERE agent_id = ?", id);
-    this.sql.exec("DELETE FROM cursors WHERE agent_id = ?", id);
+    const id = decodeSegment(rawId);
+    if (!id) return errorResponse("invalid id", 400);
+    const row = this.sql
+      .exec("SELECT id, kind, agent_id FROM tokens WHERE id = ?", id)
+      .toArray()[0] as { id: string; kind: string; agent_id: string | null } | undefined;
+    if (!row) return errorResponse("not found", 404);
+    const boundAgentId = row.agent_id ? String(row.agent_id) : null;
+
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM tokens WHERE id = ?", id);
+      if (boundAgentId) {
+        this.sql.exec("DELETE FROM agents WHERE id = ?", boundAgentId);
+        this.sql.exec("DELETE FROM topic_members WHERE agent_id = ?", boundAgentId);
+        this.sql.exec("DELETE FROM cursors WHERE agent_id = ?", boundAgentId);
+      }
+    });
+
+    for (const [ws, meta] of [...this.sockets]) {
+      if (this.socketMatches(meta, id, boundAgentId)) {
+        this.sockets.delete(ws);
+        try {
+          ws.close(4401, "revoked");
+        } catch {
+          // socket already gone
+        }
+      }
+    }
     for (const ws of this.ctx.getWebSockets()) {
       try {
-        const attachment = ws.deserializeAttachment() as { id?: string } | null;
-        if (attachment && attachment.id === id) ws.close(4401, "revoked");
+        const attachment = ws.deserializeAttachment() as
+          | { id?: string; token_id?: string }
+          | null;
+        if (!attachment) continue;
+        if (this.socketMatches(attachment, id, boundAgentId)) ws.close(4401, "revoked");
       } catch {
         // socket already gone
       }
     }
     return json({ ok: true, revoked: id });
+  }
+
+  private socketMatches(
+    meta: { id?: string; token_id?: string },
+    tokenId: string,
+    boundAgentId: string | null
+  ): boolean {
+    if (meta.token_id !== undefined) return meta.token_id === tokenId;
+    return meta.id === tokenId || (boundAgentId !== null && meta.id === boundAgentId);
   }
 
   private async handleAdminTokens(request: Request): Promise<Response> {
@@ -410,13 +542,15 @@ export class BoardDO {
     const body = parsed.value;
 
     const kind = body.kind;
-    if (kind !== "agent" && kind !== "publisher") {
+    if (kind !== "agent" && kind !== "owner" && kind !== "publisher") {
       return errorResponse("invalid kind", 400);
     }
 
     let name: string | null = null;
     if (body.name !== undefined && body.name !== null) {
-      if (typeof body.name !== "string" || !body.name.trim()) return errorResponse("invalid name", 400);
+      if (typeof body.name !== "string" || !body.name.trim()) {
+        return errorResponse("invalid name", 400);
+      }
       name = body.name.trim();
     }
     if (kind === "publisher" && !name) return errorResponse("name required", 400);
@@ -433,10 +567,10 @@ export class BoardDO {
     }
 
     const token = `pb_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
-    const id = `${kind === "agent" ? "a" : "p"}_${randomHex(6)}`;
+    const id = `t_${randomHex(6)}`;
     const hash = await sha256Hex(token);
     this.sql.exec(
-      "INSERT INTO tokens (hash, id, kind, name, topics, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO tokens (hash, id, kind, name, topics, agent_id, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)",
       hash,
       id,
       kind,
@@ -447,17 +581,31 @@ export class BoardDO {
     return json({ token, id, kind, name, topics }, 201);
   }
 
-  // ---- Agents ----------------------------------------------------------
+  // ---- Identity and visibility helpers ---------------------------------
 
   private getAgentById(id: string): AgentRow | undefined {
     return this.sql.exec("SELECT * FROM agents WHERE id = ?", id).toArray()[0] as AgentRow | undefined;
   }
 
-  private subscriptionsFor(agentId: string): SubscriptionRow[] {
+  private registeredAgent(token: TokenRow): AgentRow | undefined {
+    if (!token.agent_id) return undefined;
+    return this.getAgentById(token.agent_id);
+  }
+
+  private getTopic(name: string): TopicRow | undefined {
     return this.sql
-      .exec("SELECT topic, since_seq FROM subscriptions WHERE agent_id = ? ORDER BY topic", agentId)
-      .toArray()
-      .map((row) => ({ topic: String((row as { topic: unknown }).topic), since_seq: Number((row as { since_seq: unknown }).since_seq) }));
+      .exec("SELECT name, visibility, created_by, created_at FROM topics WHERE name = ?", name)
+      .toArray()[0] as TopicRow | undefined;
+  }
+
+  private getMembership(topic: string, agentId: string): TopicMemberRow | undefined {
+    return this.sql
+      .exec(
+        "SELECT topic, agent_id, role, since_seq, added_by, added_at FROM topic_members WHERE topic = ? AND agent_id = ?",
+        topic,
+        agentId
+      )
+      .toArray()[0] as TopicMemberRow | undefined;
   }
 
   private storedCursor(agentId: string): number | null {
@@ -467,19 +615,149 @@ export class BoardDO {
     return row ? Number(row.seq) : null;
   }
 
-  private agentView(row: AgentRow, topics: string[]) {
+  private maxSeq(): number {
+    const row = this.sql.exec("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages").toArray()[0] as
+      | { max_seq: number }
+      | undefined;
+    return row ? Number(row.max_seq) : 0;
+  }
+
+  private memberTopics(agentId: string): Array<{ name: string; role: string; since_seq: number }> {
+    const rows = this.sql
+      .exec(
+        "SELECT topic, role, since_seq FROM topic_members WHERE agent_id = ? ORDER BY topic ASC",
+        agentId
+      )
+      .toArray() as unknown as Array<{ topic: string; role: string; since_seq: number }>;
+    return rows.map((row) => ({
+      name: String(row.topic),
+      role: String(row.role),
+      since_seq: Number(row.since_seq),
+    }));
+  }
+
+  private visibleTopicNamesFor(targetAgentId: string, viewer: TokenRow): string[] {
+    if (viewer.kind === "owner") {
+      return this.sql
+        .exec("SELECT topic FROM topic_members WHERE agent_id = ? ORDER BY topic ASC", targetAgentId)
+        .toArray()
+        .map((row) => String((row as { topic: unknown }).topic));
+    }
+    if (!viewer.agent_id) return [];
+    return this.sql
+      .exec(
+        `SELECT tm.topic FROM topic_members tm
+         JOIN topic_members me ON me.topic = tm.topic AND me.agent_id = ?
+         WHERE tm.agent_id = ?
+         ORDER BY tm.topic ASC`,
+        viewer.agent_id,
+        targetAgentId
+      )
+      .toArray()
+      .map((row) => String((row as { topic: unknown }).topic));
+  }
+
+  private agentView(row: AgentRow, viewer: TokenRow) {
     return {
+      id: row.id,
       alias: row.alias,
       host: row.host ?? null,
       cwd: row.cwd ?? null,
       model: row.model ?? null,
       status: row.status,
       activity: row.activity ?? null,
-      activity_at: row.activity_at === null || row.activity_at === undefined ? null : Number(row.activity_at),
-      topics,
+      activity_at:
+        row.activity_at === null || row.activity_at === undefined ? null : Number(row.activity_at),
+      topics: this.visibleTopicNamesFor(row.id, viewer),
       last_seen: Number(row.last_seen),
     };
   }
+
+  private messageVisibility(token: TokenRow): SqlFragment {
+    if (token.kind === "owner") return { sql: "1 = 1", params: [] };
+    if (!token.agent_id) return { sql: "1 = 0", params: [] };
+    return {
+      sql: `(m.from_id = ? OR m.to_id = ? OR EXISTS (
+        SELECT 1 FROM message_topics vis_mt
+        JOIN topic_members vis_tm ON vis_tm.topic = vis_mt.topic AND vis_tm.agent_id = ?
+        WHERE vis_mt.message_seq = m.seq
+      ))`,
+      params: [token.agent_id, token.agent_id, token.agent_id],
+    };
+  }
+
+  private agentVisibility(token: TokenRow): SqlFragment {
+    if (token.kind === "owner") return { sql: "1 = 1", params: [] };
+    if (!token.agent_id) return { sql: "1 = 0", params: [] };
+    return {
+      sql: `(a.id = ? OR EXISTS (
+        SELECT 1 FROM topic_members me
+        JOIN topic_members them ON them.topic = me.topic
+        WHERE me.agent_id = ? AND them.agent_id = a.id
+      ))`,
+      params: [token.agent_id, token.agent_id],
+    };
+  }
+
+  private topicMembers(topic: string): Array<{
+    agent_id: string;
+    alias: string | null;
+    role: string;
+    since_seq: number;
+  }> {
+    const rows = this.sql
+      .exec(
+        `SELECT tm.agent_id, tm.role, tm.since_seq, a.alias
+         FROM topic_members tm
+         LEFT JOIN agents a ON a.id = tm.agent_id
+         WHERE tm.topic = ?
+         ORDER BY COALESCE(a.alias, tm.agent_id) ASC`,
+        topic
+      )
+      .toArray() as unknown as Array<{
+      agent_id: string;
+      role: string;
+      since_seq: number;
+      alias: string | null;
+    }>;
+    return rows.map((row) => ({
+      agent_id: String(row.agent_id),
+      alias: row.alias === null || row.alias === undefined ? null : String(row.alias),
+      role: String(row.role),
+      since_seq: Number(row.since_seq),
+    }));
+  }
+
+  private topicBase(row: TopicRow) {
+    return {
+      name: row.name,
+      visibility: row.visibility as TopicVisibility,
+      created_by: row.created_by ?? null,
+      created_at: Number(row.created_at),
+    };
+  }
+
+  // ---- GET /me ---------------------------------------------------------
+
+  private handleMe(token: TokenRow): Response {
+    let agent: ReturnType<BoardDO["agentView"]> | null = null;
+    if (token.agent_id) {
+      const row = this.getAgentById(token.agent_id);
+      if (row) agent = this.agentView(row, token);
+    }
+    return json({
+      identity: {
+        kind: token.kind,
+        token_id: token.id,
+        name: token.name,
+        topics: token.topics,
+        agent_id: token.agent_id ?? null,
+        agent,
+      },
+    });
+  }
+
+  // ---- Agents ----------------------------------------------------------
 
   private validateOptionalAgentFields(body: Record<string, unknown>): Response | null {
     for (const field of ["host", "cwd", "model", "activity"] as const) {
@@ -503,7 +781,9 @@ export class BoardDO {
     return null;
   }
 
-  private parseTopicsField(value: unknown): { ok: true; topics: string[] | undefined } | { ok: false; response: Response } {
+  private parseTopicsField(
+    value: unknown
+  ): { ok: true; topics: string[] | undefined } | { ok: false; response: Response } {
     if (value === undefined || value === null) return { ok: true, topics: undefined };
     if (!Array.isArray(value)) return { ok: false, response: errorResponse("invalid topics", 400) };
     const topics: string[] = [];
@@ -516,13 +796,75 @@ export class BoardDO {
     return { ok: true, topics };
   }
 
+  private applyRegistrationTopics(
+    agentId: string,
+    topics: string[],
+    sinceSeq: number,
+    now: number
+  ): void {
+    for (const name of topics) {
+      const existing = this.getTopic(name);
+      if (!existing) {
+        this.sql.exec(
+          "INSERT INTO topics (name, visibility, created_by, created_at) VALUES (?, 'private', ?, ?)",
+          name,
+          agentId,
+          now
+        );
+        this.sql.exec(
+          "INSERT INTO topic_members (topic, agent_id, role, since_seq, added_by, added_at) VALUES (?, ?, 'owner', ?, ?, ?)",
+          name,
+          agentId,
+          sinceSeq,
+          agentId,
+          now
+        );
+        continue;
+      }
+      const membership = this.getMembership(name, agentId);
+      if (membership) continue;
+      // Pre-validated: only open topics can be joined here.
+      this.sql.exec(
+        "INSERT INTO topic_members (topic, agent_id, role, since_seq, added_by, added_at) VALUES (?, ?, 'member', ?, ?, ?)",
+        name,
+        agentId,
+        sinceSeq,
+        agentId,
+        now
+      );
+    }
+  }
+
   private async handleRegister(request: Request, token: TokenRow): Promise<Response> {
-    if (token.kind !== "agent") return errorResponse("agent token required", 403);
     const parsed = await readJson(request);
     if (!parsed.ok) return parsed.response;
     const body = parsed.value;
+
+    let requestedAgentId: string | undefined;
+    if (body.agent_id !== undefined && body.agent_id !== null) {
+      if (typeof body.agent_id !== "string") return errorResponse("invalid agent_id", 400);
+      requestedAgentId = normalizeAgentId(body.agent_id);
+      if (!requestedAgentId) return errorResponse("invalid agent_id", 400);
+    }
+
+    let agentId: string;
+    let bindNow = false;
+    if (token.agent_id) {
+      if (requestedAgentId && requestedAgentId !== token.agent_id) {
+        return errorResponse("token bound to another agent id", 409);
+      }
+      agentId = token.agent_id;
+    } else {
+      agentId = requestedAgentId ?? token.id;
+      const boundElsewhere = this.sql
+        .exec("SELECT id FROM tokens WHERE agent_id = ? AND hash != ? LIMIT 1", agentId, token.hash)
+        .toArray()[0];
+      if (boundElsewhere) return errorResponse("agent id in use", 409);
+      bindNow = true;
+    }
+
+    const existing = this.getAgentById(agentId);
     const now = Date.now();
-    const existing = this.getAgentById(token.id);
 
     let alias: string;
     if (body.alias !== undefined && body.alias !== null) {
@@ -536,6 +878,16 @@ export class BoardDO {
       return errorResponse("alias required", 400);
     }
 
+    const aliasConflict = this.sql
+      .exec(
+        "SELECT id FROM agents WHERE alias = ? AND id != ? AND last_seen >= ? LIMIT 1",
+        alias,
+        agentId,
+        now - PRESENCE_TTL_MS
+      )
+      .toArray()[0];
+    if (aliasConflict) return errorResponse("alias in use", 409);
+
     const invalid = this.validateOptionalAgentFields(body);
     if (invalid) return invalid;
 
@@ -543,21 +895,24 @@ export class BoardDO {
     if (!parsedTopics.ok) return parsedTopics.response;
     const topicList = parsedTopics.topics;
 
-    const conflict = this.sql
-      .exec(
-        "SELECT id FROM agents WHERE alias = ? AND id != ? AND last_seen >= ?",
-        alias,
-        token.id,
-        now - PRESENCE_TTL_MS
-      )
-      .toArray()[0];
-    if (conflict) return errorResponse("alias in use", 409);
+    const maxSeqNow = this.maxSeq();
+    if (topicList !== undefined) {
+      for (const topicName of topicList) {
+        const topic = this.getTopic(topicName);
+        if (!topic) continue;
+        if (this.getMembership(topicName, agentId)) continue;
+        if (topic.visibility === "open") continue;
+        return errorResponse(`not a member of topic ${topicName}`, 403);
+      }
+    }
 
     const nextHost = body.host !== undefined ? cleanField(body.host, 128) : (existing?.host ?? null);
     const nextCwd = body.cwd !== undefined ? cleanField(body.cwd, 512) : (existing?.cwd ?? null);
     const nextModel = body.model !== undefined ? cleanField(body.model, 160) : (existing?.model ?? null);
     const nextStatus =
-      body.status !== undefined && body.status !== null ? String(body.status) : (existing?.status ?? "idle");
+      body.status !== undefined && body.status !== null
+        ? String(body.status)
+        : (existing?.status ?? "idle");
     const nextActivity =
       body.activity !== undefined ? cleanField(body.activity, 160) : (existing?.activity ?? null);
     const nextActivityAt =
@@ -569,85 +924,74 @@ export class BoardDO {
 
     let joinedSeq: number;
     if (!existing) {
-      joinedSeq = this.maxSeq();
-      this.sql.exec(
-        `INSERT INTO agents (id, alias, host, cwd, model, status, activity, activity_at, joined_seq, registered_at, last_seen)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        token.id,
-        alias,
-        nextHost,
-        nextCwd,
-        nextModel,
-        nextStatus,
-        nextActivity,
-        nextActivityAt,
-        joinedSeq,
-        now,
-        now
-      );
-      this.sql.exec(
-        "INSERT INTO cursors (agent_id, seq) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET seq = excluded.seq",
-        token.id,
-        joinedSeq
-      );
+      joinedSeq = maxSeqNow;
+      this.ctx.storage.transactionSync(() => {
+        if (bindNow) {
+          this.sql.exec("UPDATE tokens SET agent_id = ? WHERE hash = ?", agentId, token.hash);
+        }
+        this.sql.exec(
+          `INSERT INTO agents (id, alias, host, cwd, model, status, activity, activity_at, joined_seq, registered_at, last_seen)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          agentId,
+          alias,
+          nextHost,
+          nextCwd,
+          nextModel,
+          nextStatus,
+          nextActivity,
+          nextActivityAt,
+          joinedSeq,
+          now,
+          now
+        );
+        this.sql.exec(
+          "INSERT INTO cursors (agent_id, seq) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET seq = excluded.seq",
+          agentId,
+          joinedSeq
+        );
+        if (topicList) this.applyRegistrationTopics(agentId, topicList, joinedSeq, now);
+      });
     } else {
       joinedSeq = Number(existing.joined_seq);
-      this.sql.exec(
-        `UPDATE agents SET alias = ?, host = ?, cwd = ?, model = ?, status = ?, activity = ?, activity_at = ?, last_seen = ?
-         WHERE id = ?`,
-        alias,
-        nextHost,
-        nextCwd,
-        nextModel,
-        nextStatus,
-        nextActivity,
-        nextActivityAt,
-        now,
-        token.id
-      );
-      this.sql.exec("INSERT OR IGNORE INTO cursors (agent_id, seq) VALUES (?, ?)", token.id, joinedSeq);
+      this.ctx.storage.transactionSync(() => {
+        if (bindNow) {
+          this.sql.exec("UPDATE tokens SET agent_id = ? WHERE hash = ?", agentId, token.hash);
+        }
+        this.sql.exec(
+          `UPDATE agents SET alias = ?, host = ?, cwd = ?, model = ?, status = ?, activity = ?, activity_at = ?, last_seen = ?
+           WHERE id = ?`,
+          alias,
+          nextHost,
+          nextCwd,
+          nextModel,
+          nextStatus,
+          nextActivity,
+          nextActivityAt,
+          now,
+          agentId
+        );
+        this.sql.exec("INSERT OR IGNORE INTO cursors (agent_id, seq) VALUES (?, ?)", agentId, joinedSeq);
+        if (topicList) this.applyRegistrationTopics(agentId, topicList, maxSeqNow, now);
+      });
     }
 
-    if (topicList !== undefined) {
-      const current = new Set(this.subscriptionsFor(token.id).map((s) => s.topic));
-      const wanted = new Set(topicList);
-      for (const oldTopic of current) {
-        if (!wanted.has(oldTopic)) {
-          this.sql.exec("DELETE FROM subscriptions WHERE agent_id = ? AND topic = ?", token.id, oldTopic);
-        }
-      }
-      const sinceSeq = this.maxSeq();
-      for (const topic of topicList) {
-        if (!current.has(topic)) {
-          this.sql.exec(
-            "INSERT OR IGNORE INTO subscriptions (agent_id, topic, since_seq) VALUES (?, ?, ?)",
-            token.id,
-            topic,
-            sinceSeq
-          );
-        }
-      }
-    }
-
-    const row = this.getAgentById(token.id)!;
-    const subs = this.subscriptionsFor(token.id);
-    const cursor = this.storedCursor(token.id) ?? joinedSeq;
+    if (bindNow) token.agent_id = agentId;
+    const row = this.getAgentById(agentId)!;
+    const cursor = this.storedCursor(agentId) ?? joinedSeq;
     return json({
-      agent: this.agentView(row, subs.map((s) => s.topic)),
-      topics: subs,
+      agent: this.agentView(row, token),
+      topics: this.memberTopics(agentId),
       cursor,
       joined_seq: joinedSeq,
     });
   }
 
   private async handleHeartbeat(request: Request, token: TokenRow): Promise<Response> {
-    if (token.kind !== "agent") return errorResponse("agent token required", 403);
+    const existing = this.registeredAgent(token);
+    if (!existing) return errorResponse("not registered", 409);
     const parsed = await readJson(request);
     if (!parsed.ok) return parsed.response;
     const body = parsed.value;
-    const existing = this.getAgentById(token.id);
-    if (!existing) return errorResponse("not registered", 409);
-
     const invalid = this.validateOptionalAgentFields(body);
     if (invalid) return invalid;
 
@@ -674,41 +1018,251 @@ export class BoardDO {
       cwd,
       host,
       now,
-      token.id
+      existing.id
     );
 
-    const row = this.getAgentById(token.id)!;
-    return json({
-      ok: true,
-      agent: this.agentView(row, this.subscriptionsFor(token.id).map((s) => s.topic)),
-    });
+    const row = this.getAgentById(existing.id)!;
+    return json({ ok: true, agent: this.agentView(row, token) });
   }
 
   private async handleBye(token: TokenRow): Promise<Response> {
-    if (token.kind !== "agent") return errorResponse("agent token required", 403);
-    this.sql.exec("UPDATE agents SET last_seen = 0 WHERE id = ?", token.id);
+    if (token.agent_id) {
+      this.sql.exec("UPDATE agents SET last_seen = 0 WHERE id = ?", token.agent_id);
+    }
     return json({ ok: true });
   }
 
-  private async handleListAgents(_token: TokenRow): Promise<Response> {
+  private async handleListAgents(token: TokenRow): Promise<Response> {
     const cutoff = Date.now() - PRESENCE_TTL_MS;
+    const visibility = this.agentVisibility(token);
     const rows = this.sql
-      .exec("SELECT * FROM agents WHERE last_seen >= ? ORDER BY alias ASC", cutoff)
+      .exec(
+        `SELECT a.* FROM agents a WHERE a.last_seen >= ? AND ${visibility.sql} ORDER BY a.alias ASC`,
+        cutoff,
+        ...visibility.params
+      )
       .toArray() as unknown as AgentRow[];
-    const agents = rows.map((row) =>
-      this.agentView(row, this.subscriptionsFor(row.id).map((s) => s.topic))
-    );
+    const agents = rows.map((row) => this.agentView(row, token));
     return json({ agents });
   }
 
-  // ---- Messages --------------------------------------------------------
+  // ---- Topics ----------------------------------------------------------
 
-  private maxSeq(): number {
-    const row = this.sql.exec("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages").toArray()[0] as
-      | { max_seq: number }
-      | undefined;
-    return row ? Number(row.max_seq) : 0;
+  private handleListTopics(token: TokenRow): Response {
+    if (token.kind === "owner") {
+      const rows = this.sql
+        .exec("SELECT name, visibility, created_by, created_at FROM topics ORDER BY name ASC")
+        .toArray() as unknown as TopicRow[];
+      const topics = rows.map((row) => {
+        const membership =
+          token.agent_id !== null ? this.getMembership(row.name, token.agent_id) : undefined;
+        return {
+          ...this.topicBase(row),
+          role: "board-owner",
+          since_seq: membership ? Number(membership.since_seq) : null,
+          members: this.topicMembers(row.name),
+        };
+      });
+      return json({ topics });
+    }
+
+    const rows = this.sql
+      .exec(
+        `SELECT t.name, t.visibility, t.created_by, t.created_at, tm.role, tm.since_seq
+         FROM topics t
+         JOIN topic_members tm ON tm.topic = t.name
+         WHERE tm.agent_id = ?
+         ORDER BY t.name ASC`,
+        token.agent_id
+      )
+      .toArray() as unknown as Array<
+      TopicRow & { role: string; since_seq: number }
+    >;
+    const topics = rows.map((row) => {
+      const base = this.topicBase(row);
+      const role = String(row.role);
+      const result: Record<string, unknown> = {
+        ...base,
+        role,
+        since_seq: Number(row.since_seq),
+      };
+      if (role === "owner") result.members = this.topicMembers(row.name);
+      return result;
+    });
+    return json({ topics });
   }
+
+  private async handleCreateTopic(request: Request, token: TokenRow): Promise<Response> {
+    const parsed = await readJson(request);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.value;
+
+    if (typeof body.name !== "string") return errorResponse("invalid topic", 400);
+    const name = normalizeTopic(body.name);
+    if (!name) return errorResponse("invalid topic", 400);
+
+    let visibility: TopicVisibility = "private";
+    if (body.visibility !== undefined && body.visibility !== null) {
+      if (body.visibility !== "private" && body.visibility !== "open") {
+        return errorResponse("invalid visibility", 400);
+      }
+      visibility = body.visibility;
+    }
+
+    if (this.getTopic(name)) return errorResponse("topic exists", 409);
+
+    const now = Date.now();
+    const createdBy = token.agent_id ?? token.id;
+    const sinceSeq = this.maxSeq();
+
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec(
+          "INSERT INTO topics (name, visibility, created_by, created_at) VALUES (?, ?, ?, ?)",
+          name,
+          visibility,
+          createdBy,
+          now
+        );
+        if (token.kind === "agent") {
+          this.sql.exec(
+            "INSERT INTO topic_members (topic, agent_id, role, since_seq, added_by, added_at) VALUES (?, ?, 'owner', ?, ?, ?)",
+            name,
+            createdBy,
+            sinceSeq,
+            createdBy,
+            now
+          );
+        }
+      });
+    } catch (err) {
+      if (this.getTopic(name)) return errorResponse("topic exists", 409);
+      throw err;
+    }
+
+    const row = this.getTopic(name)!;
+    const topic: Record<string, unknown> = {
+      ...this.topicBase(row),
+      role: token.kind === "owner" ? "board-owner" : "owner",
+      since_seq: token.kind === "owner" ? null : sinceSeq,
+      members: this.topicMembers(name),
+    };
+    return json({ topic }, 201);
+  }
+
+  private canManageTopic(token: TokenRow, topic: TopicRow | undefined, name: string): Response | null {
+    if (token.kind === "owner") return null;
+    if (!topic || !token.agent_id) return errorResponse("not a topic owner", 403);
+    const membership = this.getMembership(name, token.agent_id);
+    if (!membership || membership.role !== "owner") {
+      return errorResponse("not a topic owner", 403);
+    }
+    return null;
+  }
+
+  private resolvePeer(raw: string): AgentRow | undefined {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const normalizedAlias = normalizeAlias(trimmed);
+    if (normalizedAlias) {
+      const live = this.sql
+        .exec(
+          "SELECT * FROM agents WHERE alias = ? AND last_seen >= ? ORDER BY last_seen DESC LIMIT 1",
+          normalizedAlias,
+          Date.now() - PRESENCE_TTL_MS
+        )
+        .toArray()[0] as AgentRow | undefined;
+      if (live) return live;
+    }
+    return this.getAgentById(trimmed);
+  }
+
+  private async handleAddMember(
+    request: Request,
+    token: TokenRow,
+    rawTopic: string
+  ): Promise<Response> {
+    const decodedTopic = decodeSegment(rawTopic);
+    const name = decodedTopic !== undefined ? normalizeTopic(decodedTopic) : undefined;
+    if (!name) return errorResponse("invalid topic", 400);
+    const topic = this.getTopic(name);
+    const denied = this.canManageTopic(token, topic, name);
+    if (denied) return denied;
+    if (!topic) return errorResponse("unknown topic", 404);
+
+    const parsed = await readJson(request);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.value;
+
+    if (typeof body.peer !== "string" || !body.peer.trim()) {
+      return errorResponse("invalid peer", 400);
+    }
+    const target = this.resolvePeer(body.peer);
+    if (!target) return errorResponse("unknown agent", 404);
+
+    let requestedRole: string | undefined;
+    if (body.role !== undefined && body.role !== null) {
+      if (body.role !== "owner" && body.role !== "member") {
+        return errorResponse("invalid role", 400);
+      }
+      requestedRole = body.role;
+    }
+    const existingMember = this.getMembership(name, target.id);
+    const role = requestedRole ?? existingMember?.role ?? "member";
+    const sinceSeq = this.maxSeq();
+    const now = Date.now();
+    const addedBy = token.agent_id ?? token.id;
+
+    this.sql.exec(
+      `INSERT INTO topic_members (topic, agent_id, role, since_seq, added_by, added_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(topic, agent_id) DO UPDATE SET
+         role = excluded.role,
+         since_seq = excluded.since_seq,
+         added_by = excluded.added_by,
+         added_at = excluded.added_at`,
+      name,
+      target.id,
+      role,
+      sinceSeq,
+      addedBy,
+      now
+    );
+
+    return json({
+      ok: true,
+      member: {
+        agent_id: target.id,
+        alias: target.alias,
+        role,
+        since_seq: sinceSeq,
+      },
+    });
+  }
+
+  private async handleRemoveMember(
+    token: TokenRow,
+    rawTopic: string,
+    rawAgentId: string
+  ): Promise<Response> {
+    const decodedTopic = decodeSegment(rawTopic);
+    const name = decodedTopic !== undefined ? normalizeTopic(decodedTopic) : undefined;
+    if (!name) return errorResponse("invalid topic", 400);
+    const agentId = decodeSegment(rawAgentId);
+    if (!agentId) return errorResponse("invalid agent id", 400);
+
+    const topic = this.getTopic(name);
+    const denied = this.canManageTopic(token, topic, name);
+    if (denied) return denied;
+    if (!topic) return errorResponse("unknown topic", 404);
+
+    const membership = this.getMembership(name, agentId);
+    if (!membership) return errorResponse("not a member", 404);
+    this.sql.exec("DELETE FROM topic_members WHERE topic = ? AND agent_id = ?", name, agentId);
+    return json({ ok: true });
+  }
+
+  // ---- Messages --------------------------------------------------------
 
   private getMessageById(id: string): MessageRow | undefined {
     return this.sql.exec("SELECT * FROM messages WHERE id = ?", id).toArray()[0] as MessageRow | undefined;
@@ -755,7 +1309,9 @@ export class BoardDO {
       id: row.id,
       ts: Number(row.ts),
       from: row.from,
+      from_id: row.from_id,
       to: row.to ?? null,
+      to_id: row.to_id ?? null,
       topics,
       kind: row.kind as MessageKind,
       re: row.re ?? null,
@@ -767,7 +1323,7 @@ export class BoardDO {
 
   private toMessage(row: MessageRow): Message {
     const topics = this.sql
-      .exec("SELECT topic FROM message_topics WHERE message_seq = ? ORDER BY topic", row.seq)
+      .exec("SELECT topic FROM message_topics WHERE message_seq = ? ORDER BY topic", Number(row.seq))
       .toArray()
       .map((r) => String((r as { topic: unknown }).topic));
     return this.messageJson(row, topics);
@@ -782,6 +1338,21 @@ export class BoardDO {
     const parsed = await readJson(request);
     if (!parsed.ok) return parsed.response;
     const body = parsed.value;
+    const now = Date.now();
+    const tokenKind = token.kind;
+
+    let from: string;
+    let fromId: string;
+    if (tokenKind === "publisher") {
+      if (!token.name) return errorResponse("publisher name missing", 400);
+      from = token.name;
+      fromId = token.id;
+    } else {
+      const sender = this.registeredAgent(token);
+      if (!sender) return errorResponse("not registered", 409);
+      from = sender.alias;
+      fromId = sender.id;
+    }
 
     let id: string | null = null;
     if (body.id !== undefined && body.id !== null) {
@@ -789,28 +1360,9 @@ export class BoardDO {
       id = body.id;
       const duplicate = this.getMessageById(id);
       if (duplicate) {
-        if (duplicate.from_id !== token.id) return errorResponse("id taken", 409);
+        if (duplicate.from_id !== fromId) return errorResponse("id taken", 409);
         return json({ message: this.toMessage(duplicate) }, 200);
       }
-    }
-
-    let from: string;
-    if (token.kind === "agent") {
-      const agent = this.getAgentById(token.id);
-      if (!agent) return errorResponse("not registered", 409);
-      from = agent.alias;
-    } else {
-      if (!token.name) return errorResponse("publisher name missing", 400);
-      from = token.name;
-    }
-
-    let to: string | null = null;
-    if (body.to !== undefined && body.to !== null) {
-      if (token.kind === "publisher") return errorResponse("forbidden", 403);
-      if (typeof body.to !== "string") return errorResponse("invalid to", 400);
-      const normalized = normalizeAlias(body.to);
-      if (!normalized) return errorResponse("invalid to", 400);
-      to = normalized;
     }
 
     const topics: string[] = [];
@@ -823,27 +1375,32 @@ export class BoardDO {
         if (!topics.includes(topic)) topics.push(topic);
       }
     }
-    if (token.kind === "publisher") {
-      if (topics.length === 0) return errorResponse("topics required", 400);
+
+    const hasTo = body.to !== undefined && body.to !== null;
+    const hasToId = body.to_id !== undefined && body.to_id !== null;
+
+    if (tokenKind === "publisher") {
+      if (hasTo || hasToId) return errorResponse("forbidden", 403);
+      if (topics.length === 0) return errorResponse("topics required", 403);
       if (!topics.every((topic) => topicAllowed(topic, token.topics))) {
         return errorResponse("topic not allowed", 403);
       }
+    } else if ((hasTo || hasToId) && topics.length > 0) {
+      return errorResponse("to and topics are exclusive", 400);
     }
 
     let kind: MessageKind;
-    if (token.kind === "publisher") {
+    if (tokenKind === "publisher") {
       if (body.kind !== undefined && body.kind !== null && body.kind !== "event") {
         return errorResponse("forbidden", 403);
       }
       kind = "event";
+    } else if (body.kind === undefined || body.kind === null) {
+      kind = "msg";
+    } else if (typeof body.kind === "string" && KINDS.includes(body.kind as MessageKind)) {
+      kind = body.kind as MessageKind;
     } else {
-      if (body.kind === undefined || body.kind === null) {
-        kind = "msg";
-      } else if (typeof body.kind === "string" && KINDS.includes(body.kind as MessageKind)) {
-        kind = body.kind as MessageKind;
-      } else {
-        return errorResponse("invalid kind", 400);
-      }
+      return errorResponse("invalid kind", 400);
     }
 
     let re: string | null = null;
@@ -857,24 +1414,19 @@ export class BoardDO {
       if (typeof body.body !== "string") return errorResponse("invalid body", 400);
       bodyText = body.body;
     }
-
     let dataJson: string | null = null;
     if (body.data !== undefined && body.data !== null) {
       try {
-        dataJson = JSON.stringify(body.data);
+        const serialized = JSON.stringify(body.data);
+        dataJson = serialized === undefined ? "null" : serialized;
       } catch {
         return errorResponse("invalid data", 400);
       }
     }
-
-    if (bodyText === null && dataJson === null) {
-      return errorResponse("body or data required", 400);
-    }
-
-    const encoder = new TextEncoder();
+    if (bodyText === null && dataJson === null) return errorResponse("body or data required", 400);
     const size =
-      (bodyText !== null ? encoder.encode(bodyText).length : 0) +
-      (dataJson !== null ? encoder.encode(dataJson).length : 0);
+      (bodyText !== null ? TEXT_ENCODER.encode(bodyText).byteLength : 0) +
+      (dataJson !== null ? TEXT_ENCODER.encode(dataJson).byteLength : 0);
     if (size > MAX_BODY_BYTES) return errorResponse("message too large", 413);
 
     let delivery: DeliveryMode = "steer";
@@ -884,23 +1436,108 @@ export class BoardDO {
       }
       delivery = body.delivery as DeliveryMode;
     }
-    // A publisher cannot interrupt or steer an agent; events wait for a turn.
-    if (token.kind === "publisher") delivery = "followUp";
+    if (tokenKind === "publisher") delivery = "followUp";
+    else if (tokenKind === "agent" && delivery === "interrupt") delivery = "steer";
+
+    let to: string | null = null;
+    let toId: string | null = null;
+    if (tokenKind !== "publisher") {
+      if (hasTo) {
+        if (typeof body.to !== "string") return errorResponse("invalid to", 400);
+        const normalized = normalizeAlias(body.to);
+        if (!normalized) return errorResponse("invalid to", 400);
+        const target = this.sql
+          .exec(
+            "SELECT * FROM agents WHERE alias = ? AND last_seen >= ? ORDER BY last_seen DESC LIMIT 1",
+            normalized,
+            now - PRESENCE_TTL_MS
+          )
+          .toArray()[0] as AgentRow | undefined;
+        if (!target) return errorResponse("unknown alias", 404);
+        to = target.alias;
+        toId = target.id;
+      }
+      if (hasToId) {
+        if (typeof body.to_id !== "string" || !body.to_id.trim()) {
+          return errorResponse("invalid to_id", 400);
+        }
+        const target = this.getAgentById(body.to_id.trim());
+        if (!target) return errorResponse("unknown agent", 404);
+        if (toId !== null && toId !== target.id) {
+          return errorResponse("to and to_id mismatch", 400);
+        }
+        to = target.alias;
+        toId = target.id;
+      }
+    }
+
+    const topicsToCreate: string[] = [];
+    const membershipsToCreate: Array<{ topic: string; role: string }> = [];
+    if (tokenKind === "publisher" || tokenKind === "owner") {
+      for (const topic of topics) {
+        if (!this.getTopic(topic)) topicsToCreate.push(topic);
+      }
+    } else {
+      for (const topic of topics) {
+        const existing = this.getTopic(topic);
+        if (!existing) {
+          topicsToCreate.push(topic);
+          membershipsToCreate.push({ topic, role: "owner" });
+        } else if (!this.getMembership(topic, fromId)) {
+          return errorResponse("not a topic member", 403);
+        }
+      }
+    }
+
+    if (tokenKind !== "owner") {
+      const countRow = this.sql
+        .exec(
+          "SELECT COUNT(*) AS count FROM messages WHERE from_id = ? AND ts > ?",
+          fromId,
+          now - RATE_LIMIT_WINDOW_MS
+        )
+        .toArray()[0] as { count?: number } | undefined;
+      if (Number(countRow?.count ?? 0) >= RATE_LIMIT_MAX_MESSAGES) {
+        return errorResponse("rate limit", 429);
+      }
+    }
 
     const messageId = id ?? `m_${crypto.randomUUID()}`;
-    const ts = Date.now();
+    const ts = now;
     let seq = 0;
     try {
       this.ctx.storage.transactionSync(() => {
+        const maxSeqBefore = this.maxSeq();
+        for (const topicName of topicsToCreate) {
+          const createdBy = tokenKind === "publisher" ? token.id : fromId;
+          this.sql.exec(
+            "INSERT INTO topics (name, visibility, created_by, created_at) VALUES (?, 'private', ?, ?)",
+            topicName,
+            createdBy,
+            now
+          );
+        }
+        for (const membership of membershipsToCreate) {
+          this.sql.exec(
+            "INSERT INTO topic_members (topic, agent_id, role, since_seq, added_by, added_at) VALUES (?, ?, ?, ?, ?, ?)",
+            membership.topic,
+            fromId,
+            membership.role,
+            maxSeqBefore,
+            fromId,
+            now
+          );
+        }
         const inserted = this.sql
           .exec(
-            `INSERT INTO messages (id, ts, "from", from_id, "to", kind, re, body, data, delivery)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
+            `INSERT INTO messages (id, ts, "from", from_id, "to", to_id, kind, re, body, data, delivery)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
             messageId,
             ts,
             from,
-            token.id,
+            fromId,
             to,
+            toId,
             kind,
             re,
             bodyText,
@@ -924,7 +1561,7 @@ export class BoardDO {
       if (id) {
         const duplicate = this.getMessageById(id);
         if (duplicate) {
-          if (duplicate.from_id !== token.id) return errorResponse("id taken", 409);
+          if (duplicate.from_id !== fromId) return errorResponse("id taken", 409);
           return json({ message: this.toMessage(duplicate) }, 200);
         }
       }
@@ -936,7 +1573,7 @@ export class BoardDO {
     return json({ message: this.toMessage(row) }, 201);
   }
 
-  private async handleListMessages(url: URL, _token: TokenRow): Promise<Response> {
+  private async handleListMessages(url: URL, token: TokenRow): Promise<Response> {
     const sp = url.searchParams;
     const where: string[] = [];
     const params: unknown[] = [];
@@ -965,9 +1602,20 @@ export class BoardDO {
       where.push('m."to" = ?');
       params.push(normalized);
     }
+    if (sp.has("to_id")) {
+      where.push("m.to_id = ?");
+      params.push(sp.get("to_id"));
+    }
     if (sp.has("from")) {
-      where.push('m."from" = ?');
-      params.push(sp.get("from"));
+      const raw = sp.get("from")!;
+      const normalized = normalizeAlias(raw);
+      if (normalized && normalized !== raw) {
+        where.push('(m."from" = ? OR m."from" = ?)');
+        params.push(raw, normalized);
+      } else {
+        where.push('m."from" = ?');
+        params.push(raw);
+      }
     }
     if (sp.has("kind")) {
       const kind = sp.get("kind")!;
@@ -983,6 +1631,10 @@ export class BoardDO {
     const limit = parseLimit(sp, DEFAULT_LIMIT, MAX_LIMIT);
     if (limit instanceof Response) return limit;
 
+    const visibility = this.messageVisibility(token);
+    where.push(visibility.sql);
+    params.push(...visibility.params);
+
     const sql =
       "SELECT m.* FROM messages m" +
       (where.length ? ` WHERE ${where.join(" AND ")}` : "") +
@@ -992,8 +1644,7 @@ export class BoardDO {
   }
 
   private async handleInbox(url: URL, token: TokenRow): Promise<Response> {
-    if (token.kind !== "agent") return errorResponse("agent token required", 403);
-    const agent = this.getAgentById(token.id);
+    const agent = this.registeredAgent(token);
     if (!agent) return errorResponse("not registered", 409);
 
     const sp = url.searchParams;
@@ -1006,28 +1657,31 @@ export class BoardDO {
       if (value === undefined) return errorResponse("invalid since", 400);
       effective = value;
     } else {
-      effective = this.storedCursor(token.id) ?? Number(agent.joined_seq);
+      effective = this.storedCursor(agent.id) ?? Number(agent.joined_seq);
     }
 
+    const visibility = this.messageVisibility(token);
     const rows = this.sql
       .exec(
         `SELECT m.* FROM messages m
          WHERE m.seq > ?
            AND m.from_id != ?
            AND (
-             m."to" = ?
+             m.to_id = ?
              OR EXISTS (
-               SELECT 1 FROM subscriptions s
-               JOIN message_topics mt ON mt.topic = s.topic
-               WHERE s.agent_id = ? AND mt.message_seq = m.seq AND m.seq >= s.since_seq
+               SELECT 1 FROM message_topics inv_mt
+               JOIN topic_members inv_tm ON inv_tm.topic = inv_mt.topic AND inv_tm.agent_id = ?
+               WHERE inv_mt.message_seq = m.seq AND m.seq >= inv_tm.since_seq
              )
            )
+           AND ${visibility.sql}
          ORDER BY m.seq ASC
          LIMIT ?`,
         effective,
-        token.id,
-        agent.alias,
-        token.id,
+        agent.id,
+        agent.id,
+        agent.id,
+        ...visibility.params,
         limit + 1
       )
       .toArray() as unknown as MessageRow[];
@@ -1045,8 +1699,7 @@ export class BoardDO {
   }
 
   private async handleCursor(request: Request, token: TokenRow): Promise<Response> {
-    if (token.kind !== "agent") return errorResponse("agent token required", 403);
-    const agent = this.getAgentById(token.id);
+    const agent = this.registeredAgent(token);
     if (!agent) return errorResponse("not registered", 409);
 
     const parsed = await readJson(request);
@@ -1056,33 +1709,34 @@ export class BoardDO {
       return errorResponse("invalid seq", 400);
     }
 
-    const current = this.storedCursor(token.id) ?? Number(agent.joined_seq);
+    const current = this.storedCursor(agent.id) ?? Number(agent.joined_seq);
     const max = this.maxSeq();
     const cursor = Math.min(Math.max(current, rawSeq), max);
     this.sql.exec(
       "INSERT INTO cursors (agent_id, seq) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET seq = excluded.seq",
-      token.id,
+      agent.id,
       cursor
     );
     return json({ cursor });
   }
 
   private async handleAsks(url: URL, token: TokenRow): Promise<Response> {
-    if (token.kind !== "agent") return errorResponse("agent token required", 403);
-    const agent = this.getAgentById(token.id);
+    const agent = this.registeredAgent(token);
     if (!agent) return errorResponse("not registered", 409);
 
     const rawOpen = url.searchParams.get("open");
     const open = !(rawOpen === "0" || rawOpen === "false");
 
-    const params: unknown[] = [agent.alias, Number(agent.joined_seq)];
+    const visibility = this.messageVisibility(token);
+    const params: unknown[] = [agent.id, Number(agent.joined_seq)];
     let sql = `SELECT m.* FROM messages m
-      WHERE m.kind = 'ask' AND m."to" = ? AND m.seq > ?`;
+      WHERE m.kind = 'ask' AND m.to_id = ? AND m.seq > ?`;
     if (open) {
       sql += ` AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.re = m.id AND r.from_id = ?)`;
-      params.push(token.id);
+      params.push(agent.id);
     }
-    sql += " ORDER BY m.seq ASC";
+    sql += ` AND ${visibility.sql} ORDER BY m.seq ASC`;
+    params.push(...visibility.params);
 
     const rows = this.sql.exec(sql, ...params).toArray() as unknown as MessageRow[];
     return json({ asks: this.hydrateMessages(rows) });
@@ -1098,16 +1752,18 @@ export class BoardDO {
     if (limit instanceof Response) return limit;
 
     const match = terms.map((term) => `"${term.replace(/"/g, '""')}"`).join(" ");
+    const visibility = this.messageVisibility(token);
     let rows: MessageRow[];
     try {
       rows = this.sql
         .exec(
           `SELECT m.* FROM messages m
            JOIN messages_fts ON messages_fts.rowid = m.seq
-           WHERE messages_fts MATCH ?
+           WHERE messages_fts MATCH ? AND ${visibility.sql}
            ORDER BY m.seq DESC
            LIMIT ?`,
           match,
+          ...visibility.params,
           limit
         )
         .toArray() as unknown as MessageRow[];
@@ -1119,11 +1775,11 @@ export class BoardDO {
 
   // ---- WebSocket stream ------------------------------------------------
 
-  private async handleStream(request: Request, _url: URL): Promise<Response> {
+  private async handleStream(request: Request): Promise<Response> {
     const raw = bearerToken(request);
     const token = raw ? await this.tokenByValue(raw) : null;
     if (!token) return errorResponse("unauthorized", 401);
-    if (token.kind !== "agent") return errorResponse("agent token required", 403);
+    if (token.kind === "publisher") return errorResponse("forbidden", 403);
 
     const upgrade = request.headers.get("upgrade");
     if (!upgrade || upgrade.toLowerCase() !== "websocket") {
@@ -1131,26 +1787,74 @@ export class BoardDO {
     }
 
     const [client, server] = Object.values(new WebSocketPair());
-    this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ id: token.id, kind: token.kind });
+    server.accept();
+    const meta = { id: token.agent_id ?? token.id, token_id: token.id };
+    try {
+      server.serializeAttachment(meta);
+    } catch {
+      // Attachment metadata is also kept in memory for this socket.
+    }
+    this.sockets.set(server, meta);
+
+    server.addEventListener("message", (event) => {
+      const data = (event as MessageEvent).data;
+      let text: string;
+      if (typeof data === "string") {
+        text = data;
+      } else if (data instanceof ArrayBuffer) {
+        try {
+          text = new TextDecoder().decode(data);
+        } catch {
+          return;
+        }
+      } else {
+        text = String(data);
+      }
+      if (text.trim() === "ping") {
+        try {
+          server.send("pong");
+        } catch {
+          // socket already closed
+        }
+      }
+    });
+    server.addEventListener("close", () => {
+      this.sockets.delete(server);
+    });
+    server.addEventListener("error", () => {
+      this.sockets.delete(server);
+      try {
+        server.close(1011, "websocket error");
+      } catch {
+        // already closed
+      }
+    });
+
     return new Response(null, { status: 101, webSocket: client });
   }
 
   private broadcastNudge(seq: number): void {
     const payload = JSON.stringify({ t: "nudge", seq });
-    for (const ws of this.ctx.getWebSockets()) {
+    const seen = new Set<WebSocket>();
+    const send = (ws: WebSocket) => {
+      if (seen.has(ws)) return;
+      seen.add(ws);
       try {
         ws.send(payload);
       } catch {
+        this.sockets.delete(ws);
         try {
           ws.close(1011, "send failed");
         } catch {
           // already closed
         }
       }
-    }
+    };
+    for (const ws of this.sockets.keys()) send(ws);
+    for (const ws of this.ctx.getWebSockets()) send(ws);
   }
 
+  // Hibernation-API callbacks kept for sockets accepted in older sessions.
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     let text: string;
     if (typeof message === "string") {

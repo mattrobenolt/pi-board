@@ -7,7 +7,8 @@
  *   PI_PEER_NAME   optional alias override (beats a stored board-name entry)
  *   PI_PEER_GROUPS optional comma-separated topic list (beats board-groups)
  *
- * The extension registers as a live agent on session start, heartbeats every
+ * The extension registers as a live agent on session start using a persistent
+ * agent id derived from the pi session id ("pi:<session-id>"), heartbeats every
  * 30s, listens for board nudges on a WebSocket with a 15s poll fallback, and
  * injects inbox messages into the session as custom "board" messages. Tools
  * mirror peer-chat: send_message, list_peers, wait_for_peers, set_peer_name,
@@ -25,6 +26,8 @@ const ANNOUNCE_THROTTLE_MS = 2_000;
 const POLL_FALLBACK_MS = 15_000;
 const WS_BACKOFF_INITIAL_MS = 1_000;
 const WS_BACKOFF_MAX_MS = 30_000;
+const REGISTRATION_RETRY_INITIAL_MS = 2_000;
+const REGISTRATION_RETRY_MAX_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const SENDER_LOOKUP_TIMEOUT_MS = 5_000;
 const BYE_TIMEOUT_MS = 2_000;
@@ -33,6 +36,7 @@ const MAX_INBOX_LIMIT = 200;
 const MAX_SEEN_IDS = 2048;
 const ALIAS_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const TOPIC_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,63}$/;
+const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
 const DELIVERY_MODES = ["steer", "interrupt", "followUp"] as const;
 const CONFIG_ERROR =
   "Board is not configured. Set PI_BOARD_URL (for example https://pi-board.m-a8f.workers.dev/b/dev) and PI_BOARD_TOKEN.";
@@ -41,6 +45,7 @@ type DeliveryMode = (typeof DELIVERY_MODES)[number];
 type AgentStatus = "idle" | "working" | "blocked";
 
 type AgentInfo = {
+  id?: string;
   alias: string;
   host?: string | null;
   cwd?: string | null;
@@ -57,7 +62,9 @@ type BoardMessage = {
   id: string;
   ts?: number;
   from: string;
+  from_id?: string | null;
   to?: string | null;
+  to_id?: string | null;
   topics?: string[];
   kind?: string;
   re?: string | null;
@@ -75,7 +82,7 @@ type InboxResponse = {
 
 type RegisterResponse = {
   agent?: AgentInfo;
-  topics?: Array<{ topic?: string; since_seq?: number } | string>;
+  topics?: Array<{ name?: string; topic?: string; role?: string; since_seq?: number } | string>;
   cursor?: number;
   joined_seq?: number;
 };
@@ -87,6 +94,7 @@ type BoardConfig = {
 };
 
 type BoardSelf = {
+  agentId: string;
   alias: string;
   host: string;
   cwd: string;
@@ -145,11 +153,13 @@ type ApiRequestOptions = {
 
 class BoardApiError extends Error {
   readonly status: number;
+  readonly detail?: string;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, detail?: string) {
     super(message);
     this.name = "BoardApiError";
     this.status = status;
+    this.detail = detail;
   }
 }
 
@@ -188,6 +198,35 @@ const normalizeTopic = (value: unknown): string | undefined => {
   }
   const topic = value.trim().replace(/^#/, "").toLowerCase();
   return TOPIC_PATTERN.test(topic) ? topic : undefined;
+};
+
+const normalizeAgentId = (value: unknown): string | undefined => {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const id = value.trim();
+  return AGENT_ID_PATTERN.test(id) ? id : undefined;
+};
+
+const shortAgentId = (value: unknown): string | undefined => {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const id = value.trim();
+  if (!id) {
+    return undefined;
+  }
+  if (id.length <= 16) {
+    return id;
+  }
+  const colon = id.indexOf(":");
+  if (colon >= 0) {
+    const rest = id.slice(colon + 1);
+    if (rest) {
+      return `${id.slice(0, colon)}:${rest.slice(0, 8)}…`;
+    }
+  }
+  return `${id.slice(0, 8)}…`;
 };
 
 const uniqueTopics = (values: Array<string | undefined>): string[] => {
@@ -230,6 +269,40 @@ const agentTopics = (agent: AgentInfo): string[] =>
 
 const isAgentInfo = (value: unknown): value is AgentInfo =>
   isRecord(value) && typeof value.alias === "string" && value.alias.length > 0;
+
+const isSelfAgent = (agent: AgentInfo, me: BoardSelf): boolean => {
+  if (typeof agent.id === "string" && agent.id.length > 0 && me.agentId) {
+    return agent.id === me.agentId;
+  }
+  return agent.alias === me.alias;
+};
+
+const registeredTopicNames = (response: RegisterResponse | undefined): string[] | undefined => {
+  const agentTopicList = response?.agent?.topics;
+  if (Array.isArray(agentTopicList)) {
+    return uniqueTopics(agentTopicList.map((topic) => normalizeTopic(topic)));
+  }
+  if (Array.isArray(response?.topics) && response.topics.length > 0) {
+    return uniqueTopics(
+      response.topics.map((entry) => {
+        if (typeof entry === "string") {
+          return normalizeTopic(entry);
+        }
+        if (isRecord(entry)) {
+          const name =
+            typeof entry.name === "string"
+              ? entry.name
+              : typeof entry.topic === "string"
+                ? entry.topic
+                : undefined;
+          return normalizeTopic(name);
+        }
+        return undefined;
+      }),
+    );
+  }
+  return undefined;
+};
 
 const isBoardMessage = (value: unknown): value is BoardMessage =>
   isRecord(value) &&
@@ -321,16 +394,20 @@ const requireConfig = (): BoardConfig => {
 const describeSelf = (me: BoardSelf): string => {
   const topics =
     me.topics.length > 0 ? ` in ${me.topics.map((topic) => `#${topic}`).join(", ")}` : "";
-  return `You are ${me.alias} (${me.status})${topics}.`;
+  const id = shortAgentId(me.agentId);
+  const idPart = id ? `, id ${id}` : "";
+  return `You are ${me.alias} (${me.status}${idPart})${topics}.`;
 };
 
 const describePeer = (peer: AgentInfo, me: BoardSelf | undefined, now: number): string => {
   const topics = agentTopics(peer);
   const status = agentStatus(peer);
+  const id = shortAgentId(peer.id);
+  const idPart = id ? `, id ${id}` : "";
   const head =
     topics.length > 0
-      ? `${peer.alias} (${status}) in ${topics.map((topic) => `#${topic}`).join(", ")}`
-      : `${peer.alias} (${status})`;
+      ? `${peer.alias} (${status}${idPart}) in ${topics.map((topic) => `#${topic}`).join(", ")}`
+      : `${peer.alias} (${status}${idPart})`;
   const parts: string[] = [];
   if (topics.length === 0) {
     parts.push("no topics");
@@ -370,7 +447,10 @@ const describeWaitRow = (
   if (!peer) {
     return `${alias}: gone`;
   }
-  const parts = [`${alias}: ${agentStatus(peer)}`];
+  const shortId = shortAgentId(peer.id);
+  const parts = [
+    shortId ? `${alias}: ${agentStatus(peer)} (id ${shortId})` : `${alias}: ${agentStatus(peer)}`,
+  ];
   const topics = agentTopics(peer);
   if (topics.length > 0) {
     parts.push(`in ${topics.map((topic) => `#${topic}`).join(", ")}`);
@@ -415,17 +495,40 @@ export default function (pi: ExtensionAPI) {
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let announceTimer: ReturnType<typeof setTimeout> | undefined;
   let wsReconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let registrationRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let registrationRetryMs = REGISTRATION_RETRY_INITIAL_MS;
   let ws: WebSocket | undefined;
   let wsBackoffMs = WS_BACKOFF_INITIAL_MS;
   let lastHeartbeatAt = 0;
+  let lastNoticeKey: string | undefined;
 
   const seenMessageIds = new Set<string>();
   const peerCache = new Map<string, AgentInfo>();
+  const peerCacheById = new Map<string, AgentInfo>();
   const pendingInterrupts: OutgoingBoardMessage[] = [];
   let interruptAbortPending = false;
 
   let activePoll: PollTask | undefined;
   let queuedPoll: PollTask | undefined;
+
+  const resolveSessionAgentId = (ctx: ExtensionContext): string => {
+    let sessionId = "";
+    try {
+      const raw = ctx.sessionManager?.getSessionId?.();
+      if (typeof raw === "string") {
+        sessionId = raw.trim();
+      }
+    } catch {
+      sessionId = "";
+    }
+    if (sessionId) {
+      const candidate = `pi:${sessionId}`;
+      if (AGENT_ID_PATTERN.test(candidate)) {
+        return candidate;
+      }
+    }
+    return `pi:local-${randomUUID()}`;
+  };
 
   const buildSelf = (ctx: ExtensionContext): BoardSelf => {
     const entries = ctx.sessionManager?.getEntries?.() ?? [];
@@ -461,6 +564,7 @@ export default function (pi: ExtensionAPI) {
         : undefined;
 
     return {
+      agentId: resolveSessionAgentId(ctx),
       alias,
       host: hostname(),
       cwd: ctx.cwd,
@@ -488,13 +592,132 @@ export default function (pi: ExtensionAPI) {
     if (!context?.ui?.setStatus) {
       return;
     }
-    if (offlineLabel) {
-      context.ui.setStatus("board", `board: ${offlineLabel}`);
+    try {
+      if (offlineLabel) {
+        context.ui.setStatus("board", `board: ${offlineLabel}`);
+        return;
+      }
+      if (registered && self) {
+        context.ui.setStatus("board", `board: ${self.alias} ${self.status}`);
+      }
+    } catch {
+      // Status UI may already be gone.
+    }
+  };
+
+  const notifyUi = (
+    ctx: ExtensionContext | undefined,
+    message: string,
+    type: "info" | "warning" | "error" = "info",
+  ): void => {
+    try {
+      ctx?.ui?.notify?.(message, type);
+    } catch {
+      // Notifications are best effort; the status line still carries the error.
+    }
+  };
+
+  const notifyOnce = (
+    ctx: ExtensionContext | undefined,
+    key: string,
+    message: string,
+    type: "info" | "warning" | "error" = "error",
+  ): void => {
+    if (lastNoticeKey === key) {
       return;
     }
-    if (registered && self) {
-      context.ui.setStatus("board", `board: ${self.alias} ${self.status}`);
+    lastNoticeKey = key;
+    notifyUi(ctx, message, type);
+  };
+
+  const registrationFailureLabel = (error: unknown): string => {
+    if (error instanceof BoardApiError) {
+      const detail = (error.detail ?? "").trim();
+      if (detail) {
+        return detail.length > 120 ? `${detail.slice(0, 117)}...` : detail;
+      }
+      if (error.status === 0) {
+        return "offline";
+      }
+      return `register failed (${error.status})`;
     }
+    return "offline";
+  };
+
+  const describeRegistrationFailure = (error: unknown): string => {
+    if (!(error instanceof BoardApiError)) {
+      return `Board registration failed: ${errorText(error)}`;
+    }
+    const detail = (error.detail ?? "").trim();
+    if (detail === "agent id in use") {
+      const id = self?.agentId ? ` (${self.agentId})` : "";
+      return `Board registration failed: agent id in use${id}. Another token is already bound to this persistent identity. Use the token that owns it, or mint a fresh agent token.`;
+    }
+    if (detail === "token bound to another agent id") {
+      return "Board registration failed: token bound to another agent id. PI_BOARD_TOKEN belongs to a different persistent identity; use the token minted for this session, or mint a fresh agent token.";
+    }
+    if (detail === "alias in use") {
+      const alias = self?.alias ? ` ("${self.alias}")` : "";
+      return `Board registration failed: alias in use${alias}. Choose another alias with PI_PEER_NAME or the set_peer_name tool.`;
+    }
+    if (detail.startsWith("not a member of topic ")) {
+      return `Board registration failed: ${detail}. Ask a topic owner to add this agent to that private topic, or remove it from PI_PEER_GROUPS / set_peer_groups.`;
+    }
+    if (error.status === 401 || error.status === 403) {
+      return `Board registration failed: ${errorText(error)}. Check PI_BOARD_TOKEN and its topic permissions.`;
+    }
+    return `Board registration failed: ${errorText(error)}`;
+  };
+
+  const isRetryableRegistrationError = (error: unknown): boolean => {
+    if (!(error instanceof BoardApiError)) {
+      return true;
+    }
+    if (error.status === 0 || error.status === 429 || error.status >= 500) {
+      return true;
+    }
+    const detail = (error.detail ?? "").trim();
+    if (error.status === 409 && detail === "alias in use") {
+      return true;
+    }
+    return error.status === 403 && detail.startsWith("not a member of topic ");
+  };
+
+  const clearRegistrationRetry = (): void => {
+    if (registrationRetryTimer !== undefined) {
+      clearTimeout(registrationRetryTimer);
+      registrationRetryTimer = undefined;
+    }
+  };
+
+  const scheduleRegistrationRetry = (): void => {
+    if (backgroundStarted || registered || registrationRetryTimer !== undefined) {
+      return;
+    }
+    const epoch = sessionEpoch;
+    const delay = registrationRetryMs;
+    registrationRetryMs = Math.min(REGISTRATION_RETRY_MAX_MS, registrationRetryMs * 2);
+    registrationRetryTimer = setTimeout(() => {
+      registrationRetryTimer = undefined;
+      if (epoch !== sessionEpoch || registered) {
+        return;
+      }
+      if (!resolveConfig().config) {
+        return;
+      }
+      void ensureRegistered(sessionCtx).catch(() => {
+        // The failure was reported and retry scheduling is handled there.
+      });
+    }, delay);
+    unrefTimer(registrationRetryTimer);
+  };
+
+  const reportRegistrationFailure = (ctx: ExtensionContext | undefined, error: unknown): void => {
+    const context = ctx ?? sessionCtx;
+    offlineLabel = registrationFailureLabel(error);
+    updateUiStatus(context);
+    const message = describeRegistrationFailure(error);
+    notifyOnce(context, `register:${message}`, message, "error");
   };
 
   const apiRequest = async <T = unknown>(
@@ -578,6 +801,7 @@ export default function (pi: ExtensionAPI) {
       throw new BoardApiError(
         `Board request ${method} ${path} failed (${response.status}): ${detail}`,
         response.status,
+        detail,
       );
     }
     if (text && parsed === undefined) {
@@ -586,23 +810,33 @@ export default function (pi: ExtensionAPI) {
     return parsed as T;
   };
 
-  const registerSelf = async (): Promise<RegisterResponse> => {
-    const boardSelf = ensureSelf(sessionCtx);
+  const buildRegisterBody = (
+    boardSelf: BoardSelf,
+    options: { alias?: string; topics?: string[] } = {},
+  ): Record<string, unknown> => {
     const body: Record<string, unknown> = {
-      alias: boardSelf.alias,
+      agent_id: boardSelf.agentId,
+      alias: options.alias ?? boardSelf.alias,
       host: boardSelf.host,
       cwd: boardSelf.cwd,
       model: boardSelf.model,
       status: boardSelf.status,
-      topics: boardSelf.topics,
+      topics: options.topics ?? boardSelf.topics,
     };
     if (boardSelf.activity !== undefined) {
       body.activity = boardSelf.activity;
       body.activity_at = boardSelf.activityAt;
     }
+    return body;
+  };
+
+  const registerSelf = async (
+    options: { alias?: string; topics?: string[] } = {},
+  ): Promise<RegisterResponse> => {
+    const boardSelf = ensureSelf(sessionCtx);
     const response = await apiRequest<RegisterResponse>("/agents/register", {
       method: "POST",
-      body,
+      body: buildRegisterBody(boardSelf, options),
     });
     return response ?? {};
   };
@@ -680,14 +914,23 @@ export default function (pi: ExtensionAPI) {
     for (const agent of agents) {
       if (isAgentInfo(agent)) {
         peerCache.set(agent.alias, agent);
+        if (typeof agent.id === "string" && agent.id.length > 0) {
+          peerCacheById.set(agent.id, agent);
+        }
       }
     }
   };
 
-  const refreshSenders = async (names: string[]): Promise<void> => {
-    const missing = names.some(
-      (name) => typeof name === "string" && name.length > 0 && !peerCache.has(name),
-    );
+  const refreshSenders = async (messages: BoardMessage[]): Promise<void> => {
+    const missing = messages.some((message) => {
+      if (peerCache.has(message.from)) {
+        return false;
+      }
+      if (typeof message.from_id === "string" && message.from_id.length > 0) {
+        return !peerCacheById.has(message.from_id);
+      }
+      return true;
+    });
     if (!missing) {
       return;
     }
@@ -715,7 +958,11 @@ export default function (pi: ExtensionAPI) {
   };
 
   const deliverBoardMessage = (message: BoardMessage): void => {
-    const sender = peerCache.get(message.from);
+    const sender =
+      peerCache.get(message.from) ??
+      (typeof message.from_id === "string" && message.from_id.length > 0
+        ? peerCacheById.get(message.from_id)
+        : undefined);
     const senderHost =
       typeof sender?.host === "string" && sender.host ? sender.host : undefined;
     const senderCwd = typeof sender?.cwd === "string" && sender.cwd ? sender.cwd : undefined;
@@ -723,8 +970,13 @@ export default function (pi: ExtensionAPI) {
     const ts =
       typeof message.ts === "number" && Number.isFinite(message.ts) ? message.ts : Date.now();
     const at = new Date(ts).toISOString();
-    const to =
-      typeof message.to === "string" && message.to.length > 0 ? ` to ${message.to}` : "";
+    const toName =
+      typeof message.to === "string" && message.to.length > 0
+        ? message.to
+        : typeof message.to_id === "string" && message.to_id.length > 0
+          ? message.to_id
+          : "";
+    const to = toName ? ` to ${toName}` : "";
     const topics = Array.isArray(message.topics)
       ? message.topics.filter((topic): topic is string => typeof topic === "string" && topic.length > 0)
       : [];
@@ -754,7 +1006,8 @@ export default function (pi: ExtensionAPI) {
     const delivery = normalizeDelivery(message.delivery);
     // Only direct, non-event messages may start a turn. Events and topic posts
     // wait in the inbox until the agent looks.
-    const wake = kind !== "event" && typeof message.to === "string" && message.to.length > 0;
+    const wake =
+      kind !== "event" && typeof message.to_id === "string" && message.to_id.length > 0;
     sendOutgoing(
       {
         content,
@@ -764,7 +1017,9 @@ export default function (pi: ExtensionAPI) {
           seq: message.seq,
           ts,
           from: message.from,
+          from_id: message.from_id ?? null,
           to: message.to ?? null,
+          to_id: message.to_id ?? null,
           topics,
           kind,
           re: message.re ?? null,
@@ -799,7 +1054,7 @@ export default function (pi: ExtensionAPI) {
 
     let deliveredCount = 0;
     if (unseen.length > 0) {
-      await refreshSenders(unseen.map((message) => message.from));
+      await refreshSenders(unseen);
       for (const message of unseen) {
         if (epoch !== sessionEpoch) {
           break;
@@ -922,22 +1177,33 @@ export default function (pi: ExtensionAPI) {
       await apiRequest("/agents/heartbeat", { method: "POST", body: heartbeatBody() });
       if (offlineLabel) {
         offlineLabel = undefined;
+        lastNoticeKey = undefined;
         updateUiStatus();
       }
     } catch (error) {
-      if (!(error instanceof BoardApiError) || error.status !== 409) {
+      if (!(error instanceof BoardApiError)) {
+        return;
+      }
+      if (error.status === 401 || error.status === 403) {
+        const detail = (error.detail ?? "").trim();
+        offlineLabel = registrationFailureLabel(error);
+        updateUiStatus();
+        const message =
+          error.status === 401
+            ? `Board heartbeat failed: ${detail || "unauthorized"}. PI_BOARD_TOKEN may have been revoked; mint a new token and restart the session.`
+            : `Board heartbeat failed: ${errorText(error)}`;
+        notifyOnce(sessionCtx, `heartbeat:${error.status}:${detail}`, message, "error");
+        return;
+      }
+      if (error.status !== 409) {
         return;
       }
       // The board forgot this agent (expired or reset); register again.
       try {
         const response = await registerSelf();
-        applyRegistration(response);
+        applyRegistration(response, self?.topics);
       } catch (registerError) {
-        offlineLabel =
-          registerError instanceof BoardApiError && registerError.status === 409
-            ? "alias in use"
-            : "offline";
-        updateUiStatus();
+        reportRegistrationFailure(sessionCtx, registerError);
       }
     }
   };
@@ -1023,9 +1289,20 @@ export default function (pi: ExtensionAPI) {
     socket.onerror = () => {
       // The close event that follows drives reconnection.
     };
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (ws === socket) {
         ws = undefined;
+      }
+      if (event?.code === 4401) {
+        offlineLabel = "token revoked";
+        updateUiStatus();
+        notifyOnce(
+          sessionCtx,
+          "ws:4401",
+          "Board WebSocket closed: token revoked or unauthorized (4401). Mint a new token and restart the session.",
+          "error",
+        );
+        return;
       }
       scheduleReconnect();
     };
@@ -1033,6 +1310,7 @@ export default function (pi: ExtensionAPI) {
 
   const stopBackground = (): void => {
     backgroundStarted = false;
+    clearRegistrationRetry();
     if (heartbeatTimer !== undefined) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = undefined;
@@ -1068,6 +1346,7 @@ export default function (pi: ExtensionAPI) {
     if (backgroundStarted || !registered) {
       return;
     }
+    clearRegistrationRetry();
     backgroundStarted = true;
     wsBackoffMs = WS_BACKOFF_INITIAL_MS;
     heartbeatTimer = setInterval(() => {
@@ -1081,7 +1360,10 @@ export default function (pi: ExtensionAPI) {
     connectWebSocket();
   };
 
-  const applyRegistration = (response: RegisterResponse | undefined): void => {
+  const applyRegistration = (
+    response: RegisterResponse | undefined,
+    fallbackTopics?: string[],
+  ): void => {
     if (!self) {
       return;
     }
@@ -1097,8 +1379,17 @@ export default function (pi: ExtensionAPI) {
         self.model = agent.model;
       }
     }
+    const responseTopics = registeredTopicNames(response);
+    if (responseTopics !== undefined) {
+      self.topics = responseTopics;
+    } else if (fallbackTopics !== undefined) {
+      self.topics = fallbackTopics.slice();
+    }
     registered = true;
     offlineLabel = undefined;
+    lastNoticeKey = undefined;
+    clearRegistrationRetry();
+    registrationRetryMs = REGISTRATION_RETRY_INITIAL_MS;
     updateUiStatus();
     if (!backgroundStarted) {
       startBackground();
@@ -1109,12 +1400,29 @@ export default function (pi: ExtensionAPI) {
     if (registered) {
       return;
     }
-    ensureSelf(ctx);
+    const boardSelf = ensureSelf(ctx);
     if (ctx) {
       sessionCtx = ctx;
     }
-    const response = await registerSelf();
-    applyRegistration(response);
+    const epoch = sessionEpoch;
+    try {
+      const response = await registerSelf();
+      if (epoch !== sessionEpoch) {
+        return;
+      }
+      applyRegistration(response, boardSelf.topics);
+    } catch (error) {
+      if (epoch !== sessionEpoch) {
+        throw error;
+      }
+      reportRegistrationFailure(ctx ?? sessionCtx, error);
+      if (isRetryableRegistrationError(error)) {
+        scheduleRegistrationRetry();
+      } else {
+        clearRegistrationRetry();
+      }
+      throw error;
+    }
   };
 
   const resetRuntimeState = (): void => {
@@ -1124,8 +1432,12 @@ export default function (pi: ExtensionAPI) {
     offlineLabel = undefined;
     lastHeartbeatAt = 0;
     wsBackoffMs = WS_BACKOFF_INITIAL_MS;
+    registrationRetryMs = REGISTRATION_RETRY_INITIAL_MS;
+    lastNoticeKey = undefined;
+    clearRegistrationRetry();
     seenMessageIds.clear();
     peerCache.clear();
+    peerCacheById.clear();
     pendingInterrupts.length = 0;
     interruptAbortPending = false;
   };
@@ -1153,12 +1465,9 @@ export default function (pi: ExtensionAPI) {
     }
 
     try {
-      const response = await registerSelf();
-      applyRegistration(response);
-    } catch (error) {
-      offlineLabel =
-        error instanceof BoardApiError && error.status === 409 ? "alias in use" : "offline";
-      updateUiStatus(ctx);
+      await ensureRegistered(ctx);
+    } catch {
+      // ensureRegistered reported the failure and scheduled a retry when sensible.
     }
   });
 
@@ -1245,16 +1554,16 @@ export default function (pi: ExtensionAPI) {
     name: "send_message",
     label: "Send Board Message",
     description:
-      'Send a message on the board. Address an agent by alias, a topic with "#topic", or "*" to post one message to every topic you are subscribed to. Recipients get it as a board message that can steer, interrupt, or follow up.',
+      'Send a message on the board. Address an agent by alias, an agent id (contains ":"), or a topic with "#topic". Recipients get it as a board message that can steer, interrupt, or follow up.',
     parameters: Type.Object({
       to: Type.String({
-        description: 'Agent alias, "#topic", or "*" for every topic you are subscribed to.',
+        description: 'Agent alias, agent id (contains ":"), or "#topic".',
       }),
       message: Type.String({ description: "Text to send." }),
       delivery: Type.Optional(
         StringEnum(DELIVERY_MODES, {
           description:
-            'How the recipient gets the message. "steer" (default) delivers at its next model call. "interrupt" aborts its current run and delivers immediately as a fresh turn. "followUp" waits until it finishes its current run.',
+            'How the recipient gets the message. "steer" (default) delivers at its next model call. "interrupt" aborts its current run and delivers immediately as a fresh turn (owner tokens only; agent requests are sent as steer). "followUp" waits until it finishes its current run.',
           default: "steer",
         }),
       ),
@@ -1262,19 +1571,33 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       sessionCtx = ctx;
       const rawTo = typeof params.to === "string" ? params.to.trim() : "";
-      const message = typeof params.message === "string" ? params.message : "";
       const delivery = normalizeDelivery(params.delivery);
       const failDetails = { delivery, to: rawTo, sent: false };
+      if (typeof params.message !== "string") {
+        return fail("message is required and must be a string.", failDetails);
+      }
+      const message = params.message;
       try {
         requireConfig();
-        const boardSelf = ensureSelf(ctx);
+        ensureSelf(ctx);
+
+        if (!rawTo) {
+          return fail(
+            '"to" is required. Use an agent alias, an agent id (contains ":"), or "#topic".',
+            failDetails,
+          );
+        }
+        if (rawTo === "*") {
+          return fail(
+            '"*" is not supported. Name a single topic with "#topic" (for example "#general"), an agent alias, or an agent id.',
+            failDetails,
+          );
+        }
 
         let topicTarget: string | undefined;
         let aliasTarget: string | undefined;
-        let wildcard = false;
-        if (rawTo === "*") {
-          wildcard = true;
-        } else if (rawTo.startsWith("#")) {
+        let agentIdTarget: string | undefined;
+        if (rawTo.startsWith("#")) {
           topicTarget = normalizeTopic(rawTo);
           if (!topicTarget) {
             return fail(
@@ -1282,36 +1605,38 @@ export default function (pi: ExtensionAPI) {
               failDetails,
             );
           }
+        } else if (rawTo.includes(":")) {
+          agentIdTarget = normalizeAgentId(rawTo);
+          if (!agentIdTarget) {
+            return fail(
+              `"${rawTo}" is not a usable agent id. Agent ids contain ":" (for example "pi:..." or "human:..."), start with a letter or digit, and are at most 128 characters.`,
+              failDetails,
+            );
+          }
         } else {
           aliasTarget = normalizeAlias(rawTo);
           if (!aliasTarget) {
             return fail(
-              `"${rawTo}" is not a usable alias. Use lowercase letters, digits, dot, underscore, and dash (max 32 characters), "#topic", or "*".`,
+              `"${rawTo}" is not a usable alias. Use lowercase letters, digits, dot, underscore, and dash (max 32 characters), an agent id (contains ":"), or "#topic".`,
               failDetails,
             );
           }
         }
 
-        if (wildcard && boardSelf.topics.length === 0) {
-          return fail(
-            'You are not subscribed to any topics, so "*" reaches nobody. Join topics with set_peer_groups, or address an alias or "#topic".',
-            failDetails,
-          );
-        }
-
         await ensureRegistered(ctx);
 
-        const topics = wildcard ? boardSelf.topics.slice() : topicTarget ? [topicTarget] : [];
+        // Direct (to / to_id) and topic (topics) addressing are mutually exclusive.
+        const topics = topicTarget ? [topicTarget] : [];
         const payload: Record<string, unknown> = {
           id: randomUUID(),
           body: message,
           delivery,
         };
-        if (wildcard) {
+        if (topicTarget) {
           payload.topics = topics;
-        } else if (topicTarget) {
-          payload.topics = [topicTarget];
-        } else {
+        } else if (agentIdTarget) {
+          payload.to_id = agentIdTarget;
+        } else if (aliasTarget) {
           payload.to = aliasTarget;
         }
 
@@ -1322,15 +1647,26 @@ export default function (pi: ExtensionAPI) {
         const seq = typeof response?.message?.seq === "number" ? response.message.seq : undefined;
         const id =
           typeof response?.message?.id === "string" ? response.message.id : String(payload.id);
-        const label = wildcard ? "*" : topicTarget ? `#${topicTarget}` : (aliasTarget ?? rawTo);
-        return ok(`Sent ${message.length} chars to ${label} as ${delivery} (seq ${seq ?? "?"}).`, {
-          sent: true,
-          seq,
-          id,
-          to: label,
-          topics,
-          delivery,
-        });
+        const responseDelivery = response?.message?.delivery;
+        const reportedDelivery =
+          responseDelivery === "steer" ||
+          responseDelivery === "interrupt" ||
+          responseDelivery === "followUp"
+            ? responseDelivery
+            : delivery;
+        const label = topicTarget ? `#${topicTarget}` : (agentIdTarget ?? aliasTarget ?? rawTo);
+        return ok(
+          `Sent ${message.length} chars to ${label} as ${reportedDelivery} (seq ${seq ?? "?"}).`,
+          {
+            sent: true,
+            seq,
+            id,
+            to: label,
+            to_id: agentIdTarget ?? null,
+            topics,
+            delivery: reportedDelivery,
+          },
+        );
       } catch (error) {
         return fail(errorText(error), failDetails);
       }
@@ -1341,7 +1677,7 @@ export default function (pi: ExtensionAPI) {
     name: "list_peers",
     label: "List Peers",
     description:
-      "List the other agents currently live on the board: status, topics, model, working directory, host when different, current activity with its age, and how long since each was last seen.",
+      "List the other agents currently live on the board: alias and short agent id, status, topics, model, working directory, host when different, current activity with its age, and how long since each was last seen.",
     parameters: Type.Object({
       topic: Type.Optional(
         Type.String({ description: 'Only show agents subscribed to this topic, without the "#".' }),
@@ -1364,7 +1700,7 @@ export default function (pi: ExtensionAPI) {
         cacheAgents(all);
         const now = Date.now();
         const peers = all
-          .filter((agent) => agent.alias !== boardSelf.alias)
+          .filter((agent) => !isSelfAgent(agent, boardSelf))
           .filter((agent) => !topicFilter || agentTopics(agent).includes(topicFilter))
           .sort((left, right) => left.alias.localeCompare(right.alias));
         const header = describeSelf(boardSelf);
@@ -1460,7 +1796,7 @@ export default function (pi: ExtensionAPI) {
         const indexAgents = (agents: AgentInfo[]): Map<string, AgentInfo> => {
           const live = new Map<string, AgentInfo>();
           for (const agent of agents) {
-            if (agent.alias !== boardSelf.alias) {
+            if (!isSelfAgent(agent, boardSelf)) {
               live.set(agent.alias, agent);
             }
           }
@@ -1697,16 +2033,19 @@ export default function (pi: ExtensionAPI) {
             { alias: boardSelf.alias },
           );
         }
+        const body: Record<string, unknown> = registered
+          ? { agent_id: boardSelf.agentId, alias: name }
+          : buildRegisterBody(boardSelf, { alias: name });
         const response = await apiRequest<RegisterResponse>("/agents/register", {
           method: "POST",
-          body: { alias: name },
+          body,
         });
         boardSelf.alias = name;
-        applyRegistration(response);
+        applyRegistration(response, boardSelf.topics);
         persistEntry("board-name", { name });
         return ok(
           `You are now "${name}". Other agents address you with send_message to "${name}".`,
-          { alias: name },
+          { alias: name, agent_id: boardSelf.agentId },
         );
       } catch (error) {
         return fail(errorText(error), { alias: self?.alias });
@@ -1718,11 +2057,11 @@ export default function (pi: ExtensionAPI) {
     name: "set_peer_groups",
     label: "Set Peer Groups",
     description:
-      'Replace the topics you are subscribed to. Topics are shared labels on the board; agents post to a topic with send_message to "#topic", and "*" posts to all your topics. The list is persisted in the session.',
+      'Join topics on the board. Topics are shared labels; agents post to a topic with send_message to "#topic". Missing topics are created as private topics you own, open topics are joined automatically, and private topics you are not a member of fail with an error (ask a topic owner to add you). Existing memberships are not removed. The list is persisted in the session.',
     parameters: Type.Object({
       groups: Type.Array(Type.String(), {
         description:
-          'Topic names without the "#". Pass an empty list to leave every topic. Example: ["project-x"].',
+          'Topic names without the "#". Joins these topics; existing memberships are kept. Example: ["project-x"].',
       }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -1748,19 +2087,29 @@ export default function (pi: ExtensionAPI) {
             { groups: boardSelf.topics.slice() },
           );
         }
-        await ensureRegistered(ctx);
-        const response = await apiRequest<RegisterResponse>("/agents/register", {
-          method: "POST",
-          body: { topics: normalized },
-        });
-        boardSelf.topics = normalized.slice();
-        applyRegistration(response);
-        boardSelf.topics = normalized.slice();
+        const response = await registerSelf({ topics: normalized });
+        applyRegistration(response, normalized);
         persistEntry("board-groups", { groups: normalized.slice() });
+        const topics = boardSelf.topics.slice();
         const listed =
-          normalized.length > 0 ? normalized.map((topic) => `#${topic}`).join(", ") : "no groups";
-        return ok(`You are now in ${listed}.`, { groups: normalized.slice() });
+          topics.length > 0 ? topics.map((topic) => `#${topic}`).join(", ") : "no groups";
+        return ok(`You are now in ${listed}.`, { groups: topics, requested: normalized.slice() });
       } catch (error) {
+        const detail = error instanceof BoardApiError ? (error.detail ?? "").trim() : "";
+        if (error instanceof BoardApiError && error.status === 403) {
+          if (detail.startsWith("not a member of topic ")) {
+            return fail(
+              `Cannot join topic: ${detail}. Ask a topic owner to add you to that private topic, or choose an open or new topic.`,
+              { groups: self?.topics.slice() ?? [], error: detail },
+            );
+          }
+          if (detail) {
+            return fail(
+              `Cannot update topics (403): ${detail}. If this is a private topic, ask a topic owner to add you.`,
+              { groups: self?.topics.slice() ?? [], error: detail },
+            );
+          }
+        }
         return fail(errorText(error), { groups: self?.topics.slice() ?? [] });
       }
     },

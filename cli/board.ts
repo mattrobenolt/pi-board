@@ -24,21 +24,26 @@ class CliError extends Error {}
 const USAGE = `Usage: board <command> [options]
 
 Commands:
-  send [text...] [--to <alias>] [--topic <topic>]... [--kind <kind>] [--re <id>] [--delivery <mode>] [--data <json>] [--id <id>] [--json]
+  send [text...] [--to <alias>] [--to-id <agent-id>] [--topic <topic>]... [--kind <kind>] [--re <id>] [--delivery <mode>] [--data <json>] [--id <id>] [--json]
   publish [text...] [--topic <topic>]... [--kind event] [--data <json>] [--json]
   inbox [--limit <n>] [--since <seq>] [--no-ack] [--json]
   wait [--timeout <seconds>] [--limit <n>] [--json]
-  messages [--id <id>] [--since <seq>] [--topic <topic>] [--to <alias>] [--from <alias>] [--kind <kind>] [--re <id>] [--limit <n>] [--json]
+  messages [--id <id>] [--since <seq>] [--topic <topic>] [--to <alias>] [--to-id <agent-id>] [--from <alias>] [--kind <kind>] [--re <id>] [--limit <n>] [--json]
   agents [--json]
   asks [--json]
   search <query> [--limit <n>] [--json]
-  mint --kind agent|publisher --name <name> [--topic <topic>]... [--json]
-  register --alias <alias> [--host <host>] [--cwd <cwd>] [--model <model>] [--topic <topic>]... [--json]
+  me [--json]
+  mint --kind agent|owner|publisher --name <name> [--topic <topic>]... [--json]
+  register --alias <alias> [--agent-id <id>] [--host <host>] [--cwd <cwd>] [--model <model>] [--topic <topic>]... [--json]
   heartbeat [--status <status>] [--activity <activity>] [--json]
+  topics [--json]
+  topic-create --name <name> [--visibility private|open] [--json]
+  topic-add --topic <name> --peer <alias|agent-id> [--role owner|member] [--json]
+  topic-remove --topic <name> --agent-id <id> [--json]
 
 Environment:
   BOARD_URL          Board base URL (e.g. https://host/b/dev)
-  BOARD_TOKEN        Agent or publisher bearer token
+  BOARD_TOKEN        Agent, owner, or publisher bearer token
   BOARD_ADMIN_TOKEN  Admin token (required for mint)
 
 A message argument of "-" reads the message text from stdin.`;
@@ -246,8 +251,9 @@ function printJson(data: unknown): void {
 
 function formatMessage(message: any): string {
   const seq = message?.seq ?? "?";
-  const from = message?.from ?? "?";
-  const to = message?.to ? `-> ${message.to}` : "-> *";
+  const from = message?.from ?? message?.from_id ?? "?";
+  const recipient = message?.to ?? message?.to_id;
+  const to = recipient ? `-> ${recipient}` : "-> *";
   const kind = message?.kind ?? "msg";
   const topics =
     Array.isArray(message?.topics) && message.topics.length > 0
@@ -278,6 +284,39 @@ function printMessages(messages: any, emptyText: string): void {
   for (const message of list) console.log(formatMessage(message));
 }
 
+function formatTopicList(topics: unknown): string {
+  const list = Array.isArray(topics) ? topics : [];
+  return list.map((topic) => `#${String(topic)}`).join(" ");
+}
+
+function formatAgent(agent: any): string {
+  const parts: string[] = [String(agent?.alias ?? "?")];
+  if (agent?.id) parts.push(`id=${agent.id}`);
+  parts.push(String(agent?.status ?? "?"));
+  if (agent?.host) parts.push(`host=${agent.host}`);
+  if (agent?.cwd) parts.push(`cwd=${agent.cwd}`);
+  if (agent?.model) parts.push(`model=${agent.model}`);
+  if (Array.isArray(agent?.topics) && agent.topics.length > 0) {
+    parts.push(`topics=${agent.topics.map((topic: any) => `#${topic}`).join(",")}`);
+  }
+  if (agent?.activity) parts.push(`activity=${agent.activity}`);
+  if (typeof agent?.last_seen === "number") {
+    parts.push(`last_seen=${agent.last_seen}`);
+  }
+  return parts.join(" ");
+}
+
+function unwrapCollection(data: any, key: string): any[] {
+  if (Array.isArray(data)) return data;
+  return Array.isArray(data?.[key]) ? data[key] : [];
+}
+
+function normalizeTopicArg(value: string): string {
+  const topic = value.trim().replace(/^#/, "").toLowerCase();
+  if (topic === "") throw new CliError("topic name must not be empty");
+  return topic;
+}
+
 function printSent(data: any): void {
   const message =
     data && typeof data === "object" && "message" in data ? data.message : data;
@@ -288,6 +327,9 @@ function printSent(data: any): void {
   const bits: string[] = [`sent ${message.id ?? "(no id)"}`];
   if (message.seq !== undefined) bits.push(`seq ${message.seq}`);
   if (message.to) bits.push(`to ${message.to}`);
+  if (message.to_id && message.to_id !== message.to) {
+    bits.push(`to_id ${message.to_id}`);
+  }
   if (Array.isArray(message.topics) && message.topics.length > 0) {
     bits.push(`topics ${message.topics.map((topic: any) => `#${topic}`).join(" ")}`);
   }
@@ -324,16 +366,25 @@ async function waitForMessages(
 
 async function cmdSend(argv: string[]): Promise<void> {
   const args = parseArgs(argv, {
-    values: ["to", "kind", "re", "delivery", "data", "id"],
+    values: ["to", "to-id", "kind", "re", "delivery", "data", "id"],
     multi: ["topic"],
     booleans: ["json"],
   });
+  const to = args.values.to;
+  const toId = args.values["to-id"];
+  const topics = args.multi.topic ?? [];
+  if (to !== undefined && toId !== undefined) {
+    throw new CliError("--to and --to-id are exclusive");
+  }
+  if ((to !== undefined || toId !== undefined) && topics.length > 0) {
+    throw new CliError("--to/--to-id and --topic are exclusive");
+  }
   const token = requireEnv("BOARD_TOKEN");
   const text = await collectText(args.positionals);
   const body: Record<string, unknown> = {};
   if (text !== undefined) body.body = text;
-  if (args.values.to !== undefined) body.to = args.values.to;
-  const topics = args.multi.topic ?? [];
+  if (to !== undefined) body.to = to;
+  if (toId !== undefined) body.to_id = toId;
   if (topics.length > 0) body.topics = topics;
   if (args.values.kind !== undefined) body.kind = args.values.kind;
   if (args.values.re !== undefined) body.re = args.values.re;
@@ -423,14 +474,23 @@ async function cmdWait(argv: string[]): Promise<void> {
 
 async function cmdMessages(argv: string[]): Promise<void> {
   const args = parseArgs(argv, {
-    values: ["id", "since", "topic", "to", "from", "kind", "re", "limit"],
+    values: ["id", "since", "topic", "to", "to-id", "from", "kind", "re", "limit"],
     booleans: ["json"],
   });
   const token = requireEnv("BOARD_TOKEN");
   const params = new URLSearchParams();
-  for (const key of ["id", "topic", "to", "from", "kind", "re"]) {
-    const value = args.values[key];
-    if (value !== undefined) params.set(key, value);
+  const filters: Array<[string, string]> = [
+    ["id", "id"],
+    ["topic", "topic"],
+    ["to", "to"],
+    ["to-id", "to_id"],
+    ["from", "from"],
+    ["kind", "kind"],
+    ["re", "re"],
+  ];
+  for (const [option, param] of filters) {
+    const value = args.values[option];
+    if (value !== undefined) params.set(param, value);
   }
   if (args.values.since !== undefined) {
     params.set("since", String(parseIntegerOption(args.values.since, "since", 0)));
@@ -452,28 +512,12 @@ async function cmdAgents(argv: string[]): Promise<void> {
     printJson(data);
     return;
   }
-  const agents = Array.isArray(data?.agents) ? data.agents : [];
+  const agents = unwrapCollection(data, "agents");
   if (agents.length === 0) {
     console.log("No agents.");
     return;
   }
-  for (const agent of agents) {
-    const parts: string[] = [
-      String(agent?.alias ?? "?"),
-      String(agent?.status ?? "?"),
-    ];
-    if (agent?.host) parts.push(`host=${agent.host}`);
-    if (agent?.cwd) parts.push(`cwd=${agent.cwd}`);
-    if (agent?.model) parts.push(`model=${agent.model}`);
-    if (Array.isArray(agent?.topics) && agent.topics.length > 0) {
-      parts.push(`topics=${agent.topics.map((topic: any) => `#${topic}`).join(",")}`);
-    }
-    if (agent?.activity) parts.push(`activity=${agent.activity}`);
-    if (typeof agent?.last_seen === "number") {
-      parts.push(`last_seen=${agent.last_seen}`);
-    }
-    console.log(parts.join(" "));
-  }
+  for (const agent of agents) console.log(formatAgent(agent));
 }
 
 async function cmdAsks(argv: string[]): Promise<void> {
@@ -513,10 +557,10 @@ async function cmdMint(argv: string[]): Promise<void> {
   });
   const kind = args.values.kind;
   if (kind === undefined) {
-    throw new CliError("mint requires --kind agent|publisher");
+    throw new CliError("mint requires --kind agent|owner|publisher");
   }
-  if (kind !== "agent" && kind !== "publisher") {
-    throw new CliError("--kind must be 'agent' or 'publisher'");
+  if (kind !== "agent" && kind !== "owner" && kind !== "publisher") {
+    throw new CliError("--kind must be 'agent', 'owner', or 'publisher'");
   }
   if (args.values.name === undefined || args.values.name === "") {
     throw new CliError("mint requires --name <name>");
@@ -544,7 +588,7 @@ async function cmdMint(argv: string[]): Promise<void> {
 
 async function cmdRegister(argv: string[]): Promise<void> {
   const args = parseArgs(argv, {
-    values: ["alias", "host", "cwd", "model"],
+    values: ["alias", "agent-id", "host", "cwd", "model"],
     multi: ["topic"],
     booleans: ["json"],
   });
@@ -554,6 +598,8 @@ async function cmdRegister(argv: string[]): Promise<void> {
   }
   const token = requireEnv("BOARD_TOKEN");
   const body: Record<string, unknown> = { alias };
+  const agentId = args.values["agent-id"];
+  if (agentId !== undefined) body.agent_id = agentId;
   if (args.values.host !== undefined) body.host = args.values.host;
   if (args.values.cwd !== undefined) body.cwd = args.values.cwd;
   if (args.values.model !== undefined) body.model = args.values.model;
@@ -567,6 +613,7 @@ async function cmdRegister(argv: string[]): Promise<void> {
   }
   const agent = data?.agent ?? {};
   const bits: string[] = [`registered ${agent.alias ?? alias}`];
+  if (agent.id) bits.push(`id=${agent.id}`);
   if (agent.status) bits.push(`status=${agent.status}`);
   if (data?.cursor !== undefined) bits.push(`cursor=${data.cursor}`);
   if (data?.joined_seq !== undefined) bits.push(`joined_seq=${data.joined_seq}`);
@@ -576,7 +623,9 @@ async function cmdRegister(argv: string[]): Promise<void> {
     console.log(
       `topics: ${registeredTopics
         .map((topic: any) =>
-          typeof topic === "string" ? `#${topic}` : `#${topic?.topic}`,
+          typeof topic === "string"
+            ? `#${topic}`
+            : `#${topic?.name ?? topic?.topic ?? "?"}`,
         )
         .join(" ")}`,
     );
@@ -604,6 +653,160 @@ async function cmdHeartbeat(argv: string[]): Promise<void> {
   } else {
     console.log("heartbeat ok");
   }
+}
+
+async function cmdMe(argv: string[]): Promise<void> {
+  const args = parseArgs(argv, { booleans: ["json"] });
+  const token = requireEnv("BOARD_TOKEN");
+  const { data } = await api("GET", "/me", token);
+  if (args.flags.has("json")) {
+    printJson(data);
+    return;
+  }
+  const identity = data?.identity ?? {};
+  const bits: string[] = [
+    `kind=${identity.kind ?? "?"}`,
+    `token_id=${identity.token_id ?? "?"}`,
+  ];
+  if (identity.name) bits.push(`name=${identity.name}`);
+  if (identity.agent_id) bits.push(`agent_id=${identity.agent_id}`);
+  console.log(bits.join(" "));
+  const tokenTopics = Array.isArray(identity.topics) ? identity.topics : [];
+  if (tokenTopics.length > 0) {
+    console.log(`token topics: ${formatTopicList(tokenTopics)}`);
+  }
+  if (identity.agent && typeof identity.agent === "object") {
+    console.log(`agent: ${formatAgent(identity.agent)}`);
+  } else {
+    console.log("agent: (none)");
+  }
+}
+
+async function cmdTopics(argv: string[]): Promise<void> {
+  const args = parseArgs(argv, { booleans: ["json"] });
+  const token = requireEnv("BOARD_TOKEN");
+  const { data } = await api("GET", "/topics", token);
+  if (args.flags.has("json")) {
+    printJson(data);
+    return;
+  }
+  const topics = unwrapCollection(data, "topics");
+  if (topics.length === 0) {
+    console.log("No topics.");
+    return;
+  }
+  for (const topic of topics) {
+    const parts: string[] = [`#${topic?.name ?? "?"}`];
+    if (topic?.visibility) parts.push(String(topic.visibility));
+    if (topic?.role) parts.push(`role=${topic.role}`);
+    if (typeof topic?.since_seq === "number") parts.push(`since=${topic.since_seq}`);
+    if (topic?.created_by) parts.push(`created_by=${topic.created_by}`);
+    if (Array.isArray(topic?.members) && topic.members.length > 0) {
+      parts.push(
+        `members=${topic.members
+          .map((member: any) =>
+            `${member?.alias ?? member?.agent_id ?? "?"}(${member?.role ?? "member"})`,
+          )
+          .join(",")}`,
+      );
+    }
+    console.log(parts.join(" "));
+  }
+}
+
+async function cmdTopicCreate(argv: string[]): Promise<void> {
+  const args = parseArgs(argv, {
+    values: ["name", "visibility"],
+    booleans: ["json"],
+  });
+  if (args.values.name === undefined || args.values.name.trim() === "") {
+    throw new CliError("topic-create requires --name <name>");
+  }
+  const visibility = args.values.visibility;
+  if (visibility !== undefined && visibility !== "private" && visibility !== "open") {
+    throw new CliError("--visibility must be 'private' or 'open'");
+  }
+  const token = requireEnv("BOARD_TOKEN");
+  const name = normalizeTopicArg(args.values.name);
+  const body: Record<string, unknown> = { name };
+  if (visibility !== undefined) body.visibility = visibility;
+
+  const { data } = await api("POST", "/topics", token, body);
+  if (args.flags.has("json")) {
+    printJson(data);
+    return;
+  }
+  const topic = data?.topic ?? {};
+  const bits: string[] = [`created #${topic.name ?? name}`];
+  if (topic.visibility) bits.push(`visibility=${topic.visibility}`);
+  if (topic.role) bits.push(`role=${topic.role}`);
+  console.log(bits.join(" "));
+}
+
+async function cmdTopicAdd(argv: string[]): Promise<void> {
+  const args = parseArgs(argv, {
+    values: ["topic", "peer", "role"],
+    booleans: ["json"],
+  });
+  if (args.values.topic === undefined || args.values.topic.trim() === "") {
+    throw new CliError("topic-add requires --topic <name>");
+  }
+  if (args.values.peer === undefined || args.values.peer.trim() === "") {
+    throw new CliError("topic-add requires --peer <alias|agent-id>");
+  }
+  const role = args.values.role;
+  if (role !== undefined && role !== "owner" && role !== "member") {
+    throw new CliError("--role must be 'owner' or 'member'");
+  }
+  const token = requireEnv("BOARD_TOKEN");
+  const topic = normalizeTopicArg(args.values.topic);
+  const body: Record<string, unknown> = { peer: args.values.peer };
+  if (role !== undefined) body.role = role;
+
+  const { data } = await api(
+    "POST",
+    `/topics/${encodeURIComponent(topic)}/members`,
+    token,
+    body,
+  );
+  if (args.flags.has("json")) {
+    printJson(data);
+    return;
+  }
+  const member = data?.member ?? {};
+  const label = member.alias ?? member.agent_id ?? args.values.peer;
+  const bits: string[] = [`added ${label} to #${topic}`];
+  if (member.agent_id) bits.push(`agent_id=${member.agent_id}`);
+  if (member.role) bits.push(`role=${member.role}`);
+  if (typeof member.since_seq === "number") bits.push(`since=${member.since_seq}`);
+  console.log(bits.join(" "));
+}
+
+async function cmdTopicRemove(argv: string[]): Promise<void> {
+  const args = parseArgs(argv, {
+    values: ["topic", "agent-id"],
+    booleans: ["json"],
+  });
+  if (args.values.topic === undefined || args.values.topic.trim() === "") {
+    throw new CliError("topic-remove requires --topic <name>");
+  }
+  const agentId = args.values["agent-id"];
+  if (agentId === undefined || agentId.trim() === "") {
+    throw new CliError("topic-remove requires --agent-id <id>");
+  }
+  const token = requireEnv("BOARD_TOKEN");
+  const topic = normalizeTopicArg(args.values.topic);
+
+  const { data } = await api(
+    "DELETE",
+    `/topics/${encodeURIComponent(topic)}/members/${encodeURIComponent(agentId)}`,
+    token,
+  );
+  if (args.flags.has("json")) {
+    printJson(data);
+    return;
+  }
+  console.log(`removed ${agentId} from #${topic}`);
 }
 
 async function main(): Promise<void> {
@@ -657,6 +860,21 @@ async function main(): Promise<void> {
       return;
     case "heartbeat":
       await cmdHeartbeat(rest);
+      return;
+    case "me":
+      await cmdMe(rest);
+      return;
+    case "topics":
+      await cmdTopics(rest);
+      return;
+    case "topic-create":
+      await cmdTopicCreate(rest);
+      return;
+    case "topic-add":
+      await cmdTopicAdd(rest);
+      return;
+    case "topic-remove":
+      await cmdTopicRemove(rest);
       return;
     default:
       throw new CliError(`unknown command: ${command}`);
