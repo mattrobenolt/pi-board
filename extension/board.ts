@@ -306,7 +306,6 @@ const resolveConfig = (): { config?: BoardConfig; error?: string } => {
   const ws = new URL(baseUrl);
   ws.protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
   ws.pathname = `${pathname}/stream`;
-  ws.search = `?token=${encodeURIComponent(token)}`;
   return { config: { baseUrl, token, wsUrl: ws.toString() } };
 };
 
@@ -974,7 +973,10 @@ export default function (pi: ExtensionAPI) {
     }
     let socket: WebSocket;
     try {
-      socket = new WebSocket(config.wsUrl);
+      // Node's WebSocket accepts request headers. Keep the token out of the URL.
+      socket = new WebSocket(config.wsUrl, {
+        headers: { Authorization: `Bearer ${config.token}` },
+      } as unknown as string[]);
     } catch {
       scheduleReconnect();
       return;

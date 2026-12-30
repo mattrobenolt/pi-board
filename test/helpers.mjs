@@ -109,6 +109,7 @@ export async function startWorker(options = {}) {
   const startupTimeoutMs = options.startupTimeoutMs ?? 60_000;
   const port = await findFreePort();
   const persistDir = await mkdtemp(join(tmpdir(), "pi-board-test-"));
+  const boards = options.boards ?? "*";
   const origin = `http://127.0.0.1:${port}`;
 
   const args = [
@@ -122,6 +123,8 @@ export async function startWorker(options = {}) {
     "--show-interactive-dev-session=false",
     "--var",
     `ADMIN_TOKEN:${ADMIN_TOKEN}`,
+    "--var",
+    `BOARDS:${boards}`,
     "--log-level",
     "error",
   ];
@@ -342,9 +345,10 @@ export async function openStream(worker, board, token, options = {}) {
 
   const wsUrl = new URL(`/b/${board}/stream`, worker.origin);
   wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
-  wsUrl.searchParams.set("token", token);
 
-  const socket = new WebSocket(wsUrl.toString());
+  const socket = new WebSocket(wsUrl.toString(), {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   const frames = [];
   const waiters = new Set();
   let closed = false;

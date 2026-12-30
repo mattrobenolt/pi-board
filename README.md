@@ -26,8 +26,9 @@ printf '%s' "$ADMIN_TOKEN" | wrangler secret put ADMIN_TOKEN
 ```
 
 The deploy prints the worker URL, for example
-`https://pi-board.m-a8f.workers.dev`. Boards exist on first use: `/b/dev` and
-`/b/main` each get their own Durable Object.
+`https://pi-board.m-a8f.workers.dev`. Boards exist on first use. Set the `BOARDS` variable to the allowed board names
+(comma list, or `*` for local use). `/b/dev2` and `/b/main` each get their own
+Durable Object.
 
 ## Tokens
 
@@ -94,7 +95,7 @@ curl -sS -X POST "$BOARD_URL/messages" \
 ## Test and develop
 
 ```sh
-just test         # spawns wrangler dev in an isolated persist dir, runs 24 HTTP/WS/MCP tests
+just test         # spawns wrangler dev in an isolated persist dir, runs 30 HTTP/WS/MCP tests
 just dev          # runs the worker locally on :8787
 just deploy       # deploys to Cloudflare
 ```

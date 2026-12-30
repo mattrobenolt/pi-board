@@ -135,6 +135,7 @@ type ParsedJson = { ok: true; value: Record<string, unknown> } | { ok: false; re
 
 async function readJson(request: Request): Promise<ParsedJson> {
   const text = await request.text();
+  if (text.length > 262_144) return { ok: false, response: errorResponse("payload too large", 413) };
   if (!text.trim()) return { ok: true, value: {} };
   try {
     const value = JSON.parse(text);
@@ -158,6 +159,19 @@ function bearerToken(request: Request): string | null {
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** Profile fields are display data, never instructions. Strip controls and cap length. */
+function cleanField(value: unknown, max: number): string | null {
+  if (value === null || value === undefined) return null;
+  const cleaned = String(value)
+    .replace(CONTROL_CHARS, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+  return cleaned || null;
 }
 
 function base64url(bytes: Uint8Array): string {
@@ -258,6 +272,11 @@ export class BoardDO {
     const token = await this.authenticate(request);
     if (!token) return errorResponse("unauthorized", 401);
 
+    // Publishers are write-only: they may post events and nothing else.
+    if (token.kind !== "agent" && !(method === "POST" && rest === "/messages")) {
+      return errorResponse("agent token required", 403);
+    }
+
     switch (`${method} ${rest}`) {
       case "POST /agents/register":
         return this.handleRegister(request, token);
@@ -319,9 +338,12 @@ export class BoardDO {
   // ---- Admin token minting --------------------------------------------
 
   private async handleAdminTokens(request: Request): Promise<Response> {
-    if (request.headers.get("x-pi-board-admin") !== "1") {
-      return errorResponse("forbidden", 403);
-    }
+    const expected = this.env.ADMIN_TOKEN;
+    if (!expected) return errorResponse("admin token not configured", 503);
+    const raw = bearerToken(request);
+    if (!raw) return errorResponse("unauthorized", 401);
+    const [got, want] = await Promise.all([sha256Hex(raw), sha256Hex(expected)]);
+    if (got !== want) return errorResponse("unauthorized", 401);
     const parsed = await readJson(request);
     if (!parsed.ok) return parsed.response;
     const body = parsed.value;
@@ -470,13 +492,13 @@ export class BoardDO {
       .toArray()[0];
     if (conflict) return errorResponse("alias in use", 409);
 
-    const nextHost = body.host !== undefined ? (body.host === null ? null : String(body.host)) : (existing?.host ?? null);
-    const nextCwd = body.cwd !== undefined ? (body.cwd === null ? null : String(body.cwd)) : (existing?.cwd ?? null);
-    const nextModel = body.model !== undefined ? (body.model === null ? null : String(body.model)) : (existing?.model ?? null);
+    const nextHost = body.host !== undefined ? cleanField(body.host, 128) : (existing?.host ?? null);
+    const nextCwd = body.cwd !== undefined ? cleanField(body.cwd, 512) : (existing?.cwd ?? null);
+    const nextModel = body.model !== undefined ? cleanField(body.model, 160) : (existing?.model ?? null);
     const nextStatus =
       body.status !== undefined && body.status !== null ? String(body.status) : (existing?.status ?? "idle");
     const nextActivity =
-      body.activity !== undefined ? (body.activity === null ? null : String(body.activity)) : (existing?.activity ?? null);
+      body.activity !== undefined ? cleanField(body.activity, 160) : (existing?.activity ?? null);
     const nextActivityAt =
       body.activity_at !== undefined
         ? body.activity_at === null
@@ -571,17 +593,16 @@ export class BoardDO {
     const now = Date.now();
     const status =
       body.status !== undefined && body.status !== null ? String(body.status) : existing.status;
-    const activity =
-      body.activity !== undefined ? (body.activity === null ? null : String(body.activity)) : existing.activity;
+    const activity = body.activity !== undefined ? cleanField(body.activity, 160) : existing.activity;
     const activityAt =
       body.activity_at !== undefined
         ? body.activity_at === null
           ? null
           : Number(body.activity_at)
         : existing.activity_at;
-    const model = body.model !== undefined ? (body.model === null ? null : String(body.model)) : existing.model;
-    const cwd = body.cwd !== undefined ? (body.cwd === null ? null : String(body.cwd)) : existing.cwd;
-    const host = body.host !== undefined ? (body.host === null ? null : String(body.host)) : existing.host;
+    const model = body.model !== undefined ? cleanField(body.model, 160) : existing.model;
+    const cwd = body.cwd !== undefined ? cleanField(body.cwd, 512) : existing.cwd;
+    const host = body.host !== undefined ? cleanField(body.host, 128) : existing.host;
 
     this.sql.exec(
       "UPDATE agents SET status = ?, activity = ?, activity_at = ?, model = ?, cwd = ?, host = ?, last_seen = ? WHERE id = ?",
@@ -640,17 +661,21 @@ export class BoardDO {
     const map = new Map<number, string[]>();
     for (const seq of seqs) map.set(seq, []);
     if (!seqs.length) return map;
-    const placeholders = seqs.map(() => "?").join(", ");
-    const rows = this.sql
-      .exec(
-        `SELECT message_seq, topic FROM message_topics WHERE message_seq IN (${placeholders}) ORDER BY topic`,
-        ...seqs
-      )
-      .toArray();
-    for (const row of rows) {
-      const seq = Number((row as { message_seq: unknown }).message_seq);
-      const list = map.get(seq);
-      if (list) list.push(String((row as { topic: unknown }).topic));
+    // Durable Object SQLite caps bound parameters per statement at 100.
+    for (let start = 0; start < seqs.length; start += 90) {
+      const chunk = seqs.slice(start, start + 90);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.sql
+        .exec(
+          `SELECT message_seq, topic FROM message_topics WHERE message_seq IN (${placeholders}) ORDER BY topic`,
+          ...chunk
+        )
+        .toArray();
+      for (const row of rows) {
+        const seq = Number((row as { message_seq: unknown }).message_seq);
+        const list = map.get(seq);
+        if (list) list.push(String((row as { topic: unknown }).topic));
+      }
     }
     return map;
   }
@@ -702,7 +727,10 @@ export class BoardDO {
       if (typeof body.id !== "string" || !body.id.trim()) return errorResponse("invalid id", 400);
       id = body.id;
       const duplicate = this.getMessageById(id);
-      if (duplicate) return json({ message: this.toMessage(duplicate) }, 200);
+      if (duplicate) {
+        if (duplicate.from_id !== token.id) return errorResponse("id taken", 409);
+        return json({ message: this.toMessage(duplicate) }, 200);
+      }
     }
 
     let from: string;
@@ -792,6 +820,8 @@ export class BoardDO {
       }
       delivery = body.delivery as DeliveryMode;
     }
+    // A publisher cannot interrupt or steer an agent; events wait for a turn.
+    if (token.kind === "publisher") delivery = "followUp";
 
     const messageId = id ?? `m_${crypto.randomUUID()}`;
     const ts = Date.now();
@@ -829,7 +859,10 @@ export class BoardDO {
     } catch (err) {
       if (id) {
         const duplicate = this.getMessageById(id);
-        if (duplicate) return json({ message: this.toMessage(duplicate) }, 200);
+        if (duplicate) {
+          if (duplicate.from_id !== token.id) return errorResponse("id taken", 409);
+          return json({ message: this.toMessage(duplicate) }, 200);
+        }
       }
       throw err;
     }
@@ -1022,8 +1055,8 @@ export class BoardDO {
 
   // ---- WebSocket stream ------------------------------------------------
 
-  private async handleStream(request: Request, url: URL): Promise<Response> {
-    const raw = bearerToken(request) ?? url.searchParams.get("token");
+  private async handleStream(request: Request, _url: URL): Promise<Response> {
+    const raw = bearerToken(request);
     const token = raw ? await this.tokenByValue(raw) : null;
     if (!token) return errorResponse("unauthorized", 401);
     if (token.kind !== "agent") return errorResponse("agent token required", 403);

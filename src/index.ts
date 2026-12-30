@@ -5,12 +5,13 @@ import { errorResponse, json } from "./types.ts";
 
 export { BoardDO };
 
-function bearerToken(request: Request): string | null {
-  const header = request.headers.get("authorization");
-  if (!header) return null;
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
-  const token = match?.[1]?.trim();
-  return token ? token : null;
+function boardAllowed(name: string, value: string | undefined): boolean {
+  if (!value) return false;
+  const entries = value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  return entries.includes("*") || entries.includes(name);
 }
 
 export default {
@@ -28,29 +29,16 @@ export default {
     const board = match[1];
     const rest = "/" + (match[2] ?? "");
 
-    if (rest === "/admin/tokens" && request.method === "POST") {
-      const expected = env.ADMIN_TOKEN;
-      if (!expected) return errorResponse("admin token not configured", 503);
-      if (bearerToken(request) !== expected) return errorResponse("unauthorized", 401);
-
-      const headers = new Headers(request.headers);
-      headers.set("x-pi-board-admin", "1");
-      headers.delete("content-length");
-      const forwarded = new Request(request.url, {
-        method: "POST",
-        headers,
-        body: await request.text(),
-      });
-      const stub = env.BOARD.get(env.BOARD.idFromName(board));
-      return stub.fetch(forwarded);
-    }
+    if (!boardAllowed(board, env.BOARDS)) return errorResponse("not found", 404);
 
     if (rest === "/mcp") {
       if (request.method !== "POST") return errorResponse("method not allowed", 405);
       return handleMcp(request, env, board);
     }
 
+    const headers = new Headers(request.headers);
+    headers.delete("x-pi-board-admin");
     const stub = env.BOARD.get(env.BOARD.idFromName(board));
-    return stub.fetch(request);
+    return stub.fetch(new Request(request, { headers }));
   },
 };

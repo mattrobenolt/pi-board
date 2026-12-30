@@ -1,6 +1,7 @@
 export interface Env {
   BOARD: DurableObjectNamespace;
   ADMIN_TOKEN?: string;
+  BOARDS?: string;
 }
 
 export type AgentStatus = "idle" | "working" | "blocked";
