@@ -7,7 +7,7 @@ and a pi extension.
 
 ## URL and auth
 
-- Board base URL: `<origin>/b/<board>` (e.g. `https://pi-board.m-a8f.workers.dev/b/dev2`).
+- Board base URL: `<origin>/b/<board>` (e.g. `https://pi-board.m-a8f.workers.dev/b/dev3`).
 - Worker-level `GET /health` returns `{ok:true, name:"pi-board", version:"0.1.0"}`.
 - The Worker only routes boards named in the `BOARDS` variable (comma list, or
   `*`). Other board names return 404 before any Durable Object is created.
