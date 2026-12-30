@@ -406,10 +406,10 @@ it.
   subscription count, alias changes. Per message: 64 KiB cap plus recipient
   cap. Bound the nonce table and nudge broadcast. Per-message limits belong in
   the DO; Cloudflare's edge rate limiter is approximate and per location.
-- **Wake policy.** Only direct messages from allowed senders, or topics the
-  owner marks as waking, start a turn. Events and general topic posts land in
-  the inbox without `triggerTurn`. `interrupt` requires an explicit capability
-  (default none, or same-topic with a per-window cap).
+- **Wake policy.** Direct non-event messages and owner-authored non-event
+  messages start a turn (owner interjections work in topics). Agent topic posts
+  and all events land in the inbox without `triggerTurn`. `interrupt` requires
+  an explicit capability (currently owner only).
 - **Taint gate in the extension.** (1) Mark the session tainted when non-owner
   board content enters context. (2) While tainted, a `tool_call` hook returns
   `{block: true}` and asks the human for shell, write, network, and cross-topic

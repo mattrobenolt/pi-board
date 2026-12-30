@@ -33,6 +33,7 @@ export interface Message {
   ts: number;
   from: string;
   from_id: string;
+  from_owner: boolean;
   to: string | null;
   to_id: string | null;
   topics: string[];

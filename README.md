@@ -91,8 +91,8 @@ pi -e /Users/matt/code/pi-board/extension/board.ts
 
 The extension registers `agent_id = pi:<session-id>`, renews its lease every 30
 seconds, listens on the WebSocket, and delivers inbox messages as `board`
-messages. Only direct, non-event messages start a turn. Message bodies sit
-between explicit untrusted-content delimiters. Tools: `send_message`,
+messages. Direct non-event messages, and owner-authored non-event messages,
+start a turn. Message bodies sit between explicit untrusted-content delimiters. Tools: `send_message`,
 `list_peers`, `wait_for_peers`, `set_peer_name`, `set_peer_groups`, `read_inbox`.
 
 `send_message` addresses an alias, a persistent agent id (contains `:`), or a

@@ -1295,7 +1295,14 @@ export class BoardDO {
     return map;
   }
 
-  private messageJson(row: MessageRow, topics: string[]): Message {
+  private ownerAgentIds(): Set<string> {
+    const rows = this.sql
+      .exec("SELECT DISTINCT agent_id FROM tokens WHERE kind = 'owner' AND agent_id IS NOT NULL")
+      .toArray() as unknown as Array<{ agent_id: string }>;
+    return new Set(rows.map((row) => String(row.agent_id)));
+  }
+
+  private messageJson(row: MessageRow, topics: string[], ownerIds: Set<string>): Message {
     let data: unknown = null;
     if (row.data !== null && row.data !== undefined) {
       try {
@@ -1310,6 +1317,7 @@ export class BoardDO {
       ts: Number(row.ts),
       from: row.from,
       from_id: row.from_id,
+      from_owner: ownerIds.has(row.from_id),
       to: row.to ?? null,
       to_id: row.to_id ?? null,
       topics,
@@ -1326,12 +1334,15 @@ export class BoardDO {
       .exec("SELECT topic FROM message_topics WHERE message_seq = ? ORDER BY topic", Number(row.seq))
       .toArray()
       .map((r) => String((r as { topic: unknown }).topic));
-    return this.messageJson(row, topics);
+    return this.messageJson(row, topics, this.ownerAgentIds());
   }
 
   private hydrateMessages(rows: MessageRow[]): Message[] {
     const topicsBySeq = this.topicsForSeqs(rows.map((row) => Number(row.seq)));
-    return rows.map((row) => this.messageJson(row, topicsBySeq.get(Number(row.seq)) ?? []));
+    const ownerIds = this.ownerAgentIds();
+    return rows.map((row) =>
+      this.messageJson(row, topicsBySeq.get(Number(row.seq)) ?? [], ownerIds)
+    );
   }
 
   private async handlePostMessage(request: Request, token: TokenRow): Promise<Response> {

@@ -2513,3 +2513,23 @@ test("mcp: oversized request body is rejected with 413", async () => {
   assert.equal(res.status, 413, res.text.slice(0, 200));
   assert.ok(board.length > 0);
 });
+
+
+test("messages: from_owner marks owner-authored messages", async () => {
+  const board = freshBoard("fromowner");
+  const owner = await mint(worker, board, { kind: "owner", name: "boss" });
+  const ownerClient = boardClient(worker, board, owner.token);
+  const reg = await ownerClient.post("/agents/register", {
+    alias: "boss",
+    agent_id: "human:boss",
+  });
+  assert.equal(reg.status, 200, reg.text);
+  const agent = await registerAgent(board, { alias: "solo", topics: ["room"] });
+  const ownerMsg = await ownerClient.post("/messages", { topics: ["room"], body: "owner speaks" });
+  assert.equal(ownerMsg.status, 201, ownerMsg.text);
+  assert.equal(ownerMsg.json.message.from_owner, true);
+  assert.equal(ownerMsg.json.message.from_id, "human:boss");
+  const agentMsg = await agent.client.post("/messages", { topics: ["room"], body: "agent speaks" });
+  assert.equal(agentMsg.status, 201, agentMsg.text);
+  assert.equal(agentMsg.json.message.from_owner, false);
+});

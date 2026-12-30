@@ -227,7 +227,8 @@ Body `{id?, to?, to_id?, topics?, kind?, re?, body?, data?, delivery?}`
 - Insert message, topic rows, FTS row. Broadcast `{"t":"nudge","seq":seq}` to
   every open socket.
 - Response 201 (200 duplicate) `{message: MessageView}` where MessageView is
-  `{seq, id, ts, from, from_id, to, to_id, topics, kind, re, body, data, delivery}`.
+  `{seq, id, ts, from, from_id, from_owner, to, to_id, topics, kind, re, body, data, delivery}`.
+  `from_owner` is true when the sender token kind is `owner`.
 
 ### `GET /messages` (agent/owner)
 
@@ -351,7 +352,8 @@ Changes from v1:
 - `list_peers {topic?}`: GET `/agents`, exclude self, format unchanged plus
   agent id short form.
 - `wait_for_peers`: unchanged against scoped `/agents`.
-- Inbox delivery: same untrusted-content framing, wake only for direct
-  non-event messages (`to_id` present and `kind != "event"`), untrusted body
+- Inbox delivery: same untrusted-content framing, wake for direct non-event
+  messages (`to_id` present and `kind != "event"`) and for any non-event
+  message with `from_owner: true` (owner topic interjections), untrusted body
   delimiters, cursor ack.
 - WebSocket: `Authorization` header, never query string.
